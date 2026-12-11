@@ -97,6 +97,7 @@ class Chrome:
         self.browser = None
         self.browser_session = None
         self.sessions = {}
+        self.retired_sessions = set()
         self.session_lock = asyncio.Lock()
         self.tab_order = []
         self.viewports = {}
@@ -177,6 +178,22 @@ class Chrome:
         except Exception as exc:
             raise BrowserError(f"Chrome could not complete {method}.") from exc
 
+    async def refresh_sessions(self, *, reconnect=False):
+        async with self.session_lock:
+            if reconnect:
+                try:
+                    await asyncio.wait_for(self.browser.reattach(), 12)
+                    self.browser_session = (await self.command("Target.attachToBrowserTarget"))["sessionId"]
+                    await self.command("Browser.setDownloadBehavior", {"behavior": "deny"})
+                except Exception as exc:
+                    raise BrowserError("Browser Use could not reconnect to the open Chrome session.") from exc
+            for session in set(self.sessions.values()):
+                with suppress(BrowserError):
+                    await self.command("Target.detachFromTarget", {"sessionId": session}, timeout=0.6)
+            self.retired_sessions.update(self.sessions.values())
+            self.sessions.clear()
+            self.viewports.clear()
+
     async def tabs(self):
         targets = (await self.command("Target.getTargets"))["targetInfos"]
         pages = {item["targetId"]: item["url"] for item in targets if item["type"] == "page" and (
@@ -223,10 +240,17 @@ class Chrome:
                 if target not in self.sessions:
                     if iframe:
                         result = await self.command("Target.attachToTarget", {"targetId": target, "flatten": True})
-                        self.sessions[target] = result["sessionId"]
+                        session = result["sessionId"]
+                        await self.command("Page.enable", session=session)
+                        self.sessions[target] = session
                     else:
                         result = await self.harness({"meta": "switch_tab", "target_id": target})
-                        self.sessions[target] = result["session_id"]
+                        session = result["session_id"]
+                        if session in self.retired_sessions:
+                            attached = await self.command("Target.attachToTarget", {"targetId": target, "flatten": True})
+                            session = attached["sessionId"]
+                            await self.command("Page.enable", session=session)
+                        self.sessions[target] = session
                 return self.sessions[target]
         except Exception as exc:
             raise BrowserError("The Chrome tab or frame is no longer available.") from exc
@@ -281,6 +305,19 @@ class Tab:
             return base64.b64decode(result["data"])
         except BrowserError:
             return None
+
+    async def pending_dialog(self):
+        try:
+            reply = await self.chrome.harness({"meta": "pending_dialog"}, timeout=1)
+            dialog = reply.get("dialog")
+            if not dialog:
+                return None, None
+            events = await self.chrome.harness({"meta": "drain_events"}, timeout=1)
+            session = next((event.get("session_id") for event in reversed(events["events"])
+                            if event["method"] == "Page.javascriptDialogOpening" and event["params"] == dialog), None)
+            return dialog, session
+        except (OSError, RuntimeError):
+            return None, None
 
     async def document_id(self):
         return (await self.command("Page.getFrameTree"))["frameTree"]["frame"]["loaderId"]

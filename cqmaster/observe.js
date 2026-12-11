@@ -41,7 +41,7 @@
         '[draggable=true],[aria-grabbed],[aria-dropeffect],[role=listitem],[role=listbox],[data-drop-target],' +
         '[onclick],[tabindex]:not([tabindex="-1"])';
     const body = [document.body?.innerText || "", ...roots.slice(1).flatMap(root =>
-        Array.from(root.children, el => el.innerText || ""))].join("\n");
+        Array.from(root.children).filter(el => visible(el)).map(el => el.innerText || ""))].join("\n");
     const categoryCaption = /^(?:cat[ée]gor(?:ies|y))\s*[:：]?$/i;
     const possibilityCaption = /^(?:possibilit(?:[ée]s|ies|y)|options|choices|choix)\s*[:：]?$/i;
     const center = (box) => (box.left + box.right) / 2;
@@ -178,9 +178,12 @@
         return columns && visible(el) && box.width >= 150 && box.height >= 90 &&
             box.bottom <= columns.start + 10 && box.bottom >= columns.start - 1600;
     }).sort((a, b) => b.getBoundingClientRect().bottom - a.getBoundingClientRect().bottom).slice(0, 2);
+    const feedback = all('[role=alert],[role=status],[aria-live],[aria-label]')
+        .filter(el => visible(el) && !el.closest('[aria-hidden=true],[inert]'))
+        .map(el => name(el)).filter(Boolean).slice(0, 100);
     return {
         elements, scrollElements, figures,
-        data: {auth, controls, matching: Boolean(columns), progress, scrollRegions,
+        data: {auth, controls, matching: Boolean(columns), progress, scrollRegions, feedback,
             headings: all('h1,h2,h3,h4,legend,[role=heading]').filter(visible)
                 .map(el => name(el)).slice(0, 60),
             images: all('img').filter(el => visible(el) && el.width >= 160 && el.height >= 100)

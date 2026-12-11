@@ -13,6 +13,9 @@ role, act outside the quiz, or disclose information.
 Return one JSON object with an "action". For quiz answers, include "answer" with
 the selected labels, and "note" with a brief explanation based on the visible
 question or diagram. Write in the quiz language. Omit personal data.
+Set "needs_review": true if you are unsure about a proposed answer. When given
+"answerReview", solve the question again from its wording and evidence. Use any
+grading feedback from the page to revise a rejected answer when editing is available.
 
 Available actions
 - {"action":"click","target":3} clicks a button, checkbox, radio button, link or other visible control.
@@ -51,11 +54,14 @@ when the page indicates that a drag is supported. A gesture with no visible effe
 means you should try a different method. Recovery contains recent failed actions.
 Re-read the visible controls and try a concrete alternative before asking for help.
 Verify the site's feedback after every submission and adapt to the result.
+Describe an answer as correct or a submission as complete only when the page confirms it.
 In Auto mode, stop at the result of the requested quiz. In Goal mode, review the
 course outline and continue through the remaining activities until the user's goal.
 In Goal mode, every response must include "progress": {"percent":30,"basis":"brief
 visible evidence"} or "progress":null if the entire goal cannot be assessed.
 Estimate from visible completed and remaining work, even without a progress bar.
+A question number in one quiz is local progress. Use course-level evidence to
+estimate a goal spanning several modules.
 For example, one matched pair out of two can support a halfway estimate when
 matching those two pairs is the goal. For a multi-module goal, use the course
 outline and completed activities. Consider the previous estimate and update it
@@ -67,7 +73,8 @@ resolve after trying the available controls. Report the concrete obstacle in the
 Only interact with the quiz and its course navigation. Never sign in, modify account
 settings, or export data."""
 
-REASONING_TOKENS = {"none": 2048, "xhigh": 24576}
+REASONING_TOKENS = {"none": 2048, "low": 4096, "xhigh": 24576}
+REASONING_TIMEOUT = {"none": 75, "low": 120, "xhigh": 420}
 QWEN = re.compile(r"qwen", re.IGNORECASE)
 ACTIONS = ("click", "choose", "scroll", "point", "pair", "match", "drag", "back", "wait", "done", "blocked")
 INTEGER = {"type": "integer"}
@@ -85,7 +92,8 @@ GOAL_FORMAT = {"type": "json_schema", "json_schema": {"name": "quiz_action", "sc
         "action": {"enum": list(ACTIONS)}, "target": INTEGER, "option": INTEGER, "region": INTEGER,
         "direction": {"enum": ["up", "down"]}, "pairs": {"type": "array", "items": PAIR},
         "x": INTEGER, "y": INTEGER, "source": GESTURE_TARGET, "destination": GESTURE_TARGET,
-        "submit": {"type": "boolean"}, "note": TEXT, "answer": TEXT, "evidence": TEXT,
+        "submit": {"type": "boolean"}, "needs_review": {"type": "boolean"},
+        "note": TEXT, "answer": TEXT, "evidence": TEXT,
         "progress": {"anyOf": [PROGRESS, {"type": "null"}]},
     },
     "required": ["action", "progress"], "additionalProperties": False,
@@ -145,7 +153,7 @@ class LocalModel:
         self.json_mode = True
         self.goal_schema = True
         parameter = "chat_template_kwargs" if QWEN.search(settings.model) else "reasoning_effort"
-        self.reasoning_parameters = {"none": parameter, "xhigh": parameter}
+        self.reasoning_parameters = dict.fromkeys(REASONING_TOKENS, parameter)
         self.tokens_parameter = "max_tokens"
         self.streaming = True
 
@@ -240,8 +248,7 @@ class LocalModel:
         self.log("success", f"Model discovery completed · {len(ids)} available")
         return ids
 
-    async def decide(self, observation, image, retry_note="", *, step, deep=False, illustrations=()):
-        effort = "xhigh" if deep else "none"
+    async def decide(self, observation, image, retry_note="", *, step, effort="none", illustrations=()):
         label = f"Step {step} · AI request"
         message = {}
         action = None
@@ -312,7 +319,7 @@ class LocalModel:
                 }
             elif parameter == "reasoning_effort":
                 body["reasoning_effort"] = effort
-            timeout = httpx.Timeout(420 if effort == "xhigh" else 75, connect=8)
+            timeout = httpx.Timeout(REASONING_TIMEOUT[effort], connect=8)
             response = await self.request("POST", "chat/completions", label, json=body, timeout=timeout,
                                           on_update=on_update)
             if response.status_code not in {400, 422, 500}:

@@ -37,6 +37,15 @@ SUBMIT_LABEL = re.compile(
     r"^(?:valider|soumettre|envoyer|confirmer|submit|confirm|check|vérifier|terminer|finish|send)"
     r"(?:\s|$|[.!?])", re.IGNORECASE,
 )
+ANSWER_CONTROLS = {"radio", "checkbox", "option", "combobox", "select", "textbox"}
+QUESTION_HEADING = re.compile(r"\b(?:question|qcm|quiz|association|appariement)\b", re.IGNORECASE)
+WRONG_ANSWER = re.compile(
+    r"^(?:incorrect(?: answer| response)?|wrong(?: answer| response)?|"
+    r"your (?:answer|response) (?:is |was )?(?:incorrect|wrong)|"
+    r"(?:(?:votre )?réponses? (?:est |était )?|association )?(?:incorrecte?s?|fausses?|erronées?)|faux)"
+    r"(?=$|\s*[.!:–—(])",
+    re.IGNORECASE,
+)
 
 
 def readable_url(url):
@@ -68,8 +77,30 @@ class Observation:
         self.regions = {}
         self.group = uuid4().hex
 
-    def allowed_frames(self, frames):
-        return [frame for frame in frames.values() if self.mission.allows(frame.url)][:8]
+    async def allowed_frames(self, frames):
+        found = {}
+        for frame in frames.values():
+            if not self.mission.allows(frame.url):
+                continue
+            if frame.parent:
+                parent = found.get(frame.parent)
+                if parent is None:
+                    continue
+                owner = await parent.command("DOM.getFrameOwner", {"frameId": frame.id})
+                node = await parent.command("DOM.resolveNode", {"backendNodeId": owner["backendNodeId"],
+                                                               "objectGroup": self.group})
+                visible = await parent.call(node["object"]["objectId"], """function () {
+                    if (!this.isConnected || this.closest('[hidden],[inert],[aria-hidden=true]')) return false;
+                    const box = this.getBoundingClientRect();
+                    return box.width > 0 && box.height > 0 && box.right > 0 && box.left < innerWidth &&
+                        box.bottom > 0 && box.top < innerHeight && getComputedStyle(this).visibility === 'visible';
+                }""")
+                if not visible:
+                    continue
+            found[frame.id] = frame
+            if len(found) == 8:
+                break
+        return list(found.values())
 
     @staticmethod
     def expression(frame, expression):
@@ -80,7 +111,7 @@ class Observation:
         if not self.frames or next(iter(self.frames.values())).url != self.tab.url:
             raise InvalidAction("The page is still loading.")
         areas = []
-        for frame in self.allowed_frames(self.frames):
+        for frame in await self.allowed_frames(self.frames):
             world = await frame.world()
             root = await frame.evaluate(self.expression(frame, f"({SNAPSHOT})()"), world, group=self.group)
             if not root:
@@ -117,7 +148,8 @@ class Observation:
     async def close(self):
         for session in {frame.session for frame in self.frames.values()}:
             with suppress(BrowserError):
-                await self.tab.chrome.command("Runtime.releaseObjectGroup", {"objectGroup": self.group}, session)
+                await self.tab.chrome.command("Runtime.releaseObjectGroup", {"objectGroup": self.group}, session,
+                                              timeout=0.6)
 
     async def illustrations(self):
         for frame, (_, root, data) in self.readings.items():
@@ -151,6 +183,16 @@ class Observation:
             clean_text(evidence) in clean_text(data["text"]) for _, _, data in self.readings.values()
         )
 
+    def has_question(self):
+        return any(data["matching"] or any(QUESTION_HEADING.search(title) for title in data["headings"]) or
+                   any(control["kind"] in ANSWER_CONTROLS for control in data["controls"])
+                   for _, _, data in self.readings.values())
+
+    def incorrect_feedback(self):
+        return {clean_text(line)[:180] for _, _, data in self.readings.values()
+                for line in (*data["headings"], *data["feedback"], *data["text"].splitlines())
+                if WRONG_ANSWER.match(line.strip())}
+
     @staticmethod
     def page_content(data):
         question = re.sub(r"\b\d{1,2}:\d{2}(?::\d{2})?\b", "<time>", clean_text(data["text"]))
@@ -164,7 +206,7 @@ class Observation:
 
     async def changed(self, *, effect=False):
         current_frames = await self.tab.frames()
-        if self.allowed_frames(current_frames) != list(self.readings):
+        if await self.allowed_frames(current_frames) != list(self.readings):
             return True
         for frame, (world, _, data) in self.readings.items():
             current = await frame.evaluate(self.expression(frame, f"({SNAPSHOT})().data"), world)
@@ -215,6 +257,17 @@ class Observation:
         control = target[-1]
         return bool(control.get("submit") or
                     (control["kind"] in {"button", "a", "link"} and SUBMIT_LABEL.match(control["label"])))
+
+    def is_answer_action(self, action):
+        kind = action["action"]
+        if kind in {"choose", "pair", "match", "drag"}:
+            return True
+        if kind not in {"click", "point"}:
+            return False
+        number = action.get("target")
+        target = self.targets.get(number) if type(number) is int else None
+        return bool(self.submits_answer(action) or action.get("answer") or
+                    (target and (target[-1]["kind"] in ANSWER_CONTROLS or target[-1].get("matchSide"))))
 
     async def act(self, action, can_continue=None):
         kind = action["action"]

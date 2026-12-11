@@ -210,7 +210,7 @@ function renderTurns(mission, turns) {
   journal.dataset.log = key;
   const entries = turns.map((turn) => {
     const entry = node("article", "", "ai-turn");
-    const mode = turn.effort === "xhigh" ? "xhigh" : "Fast";
+    const mode = {none: "Fast", low: "Reasoning (low)", xhigh: "Reasoning (xhigh)"}[turn.effort];
     entry.append(node("h3", `Step ${turn.step} · ${mode} · ${turn.status}`));
     if (turn.reasoning) entry.append(node("h4", "Reasoning"), node("div", turn.reasoning, "turn-text"));
     if (turn.answer || turn.response) {

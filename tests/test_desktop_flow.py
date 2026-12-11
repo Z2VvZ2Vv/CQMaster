@@ -11,6 +11,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from cqmaster import config
 from cqmaster.ai_queue import AIQueue
+from cqmaster.chrome import BrowserError, Chrome, Tab
 from cqmaster.model import LocalModel, ModelError
 from cqmaster.login import default_sign_in, protect, sign_in_origins
 from cqmaster.runtime import Runtime, Session
@@ -106,7 +107,8 @@ class Fixture(BaseHTTPRequestHandler):
                 };
                 </script>""")
         elif path == "/iframe-paires":
-            self.reply(f'<iframe title="Quiz" width="1000" height="700" '
+            self.reply(f'<iframe hidden src="/paires"></iframe>'
+                       f'<iframe title="Quiz" width="1000" height="700" '
                        f'src="http://localhost:{self.server.server_port}/paires-hors-ecran"></iframe>')
         elif path == "/paires-hors-ecran":
             self.reply("""<div id="widget"></div><template id="quiz">
@@ -152,6 +154,39 @@ class Fixture(BaseHTTPRequestHandler):
                 };
                 const outline = quiz.querySelector('button');
                 setInterval(() => outline.setAttribute('aria-expanded', outline.getAttribute('aria-expanded') === 'false'), 75);
+                </script>""")
+        elif path == "/raisonnement":
+            self.reply('<h1>Parcours de raisonnement</h1><a href="/quiz-retour">Ouvrir le quiz de raisonnement</a>')
+        elif path == "/quiz-retour":
+            self.reply("""<h1>Question du quiz de raisonnement</h1>
+                <p>Quel entier est pair ?</p>
+                <label><input id="three" type="radio" name="answer">Trois</label>
+                <label><input id="four" type="radio" name="answer">Quatre</label>
+                <button>Soumettre</button><p role="status"></p>
+                <script>
+                document.querySelector('button').onclick = () => {
+                    if (document.querySelector('#four').checked) {
+                        document.body.innerHTML = '<h1>Quiz de raisonnement réussi</h1>';
+                    } else {
+                        document.querySelector('[role=status]').innerText = 'Réponse incorrecte.';
+                    }
+                };
+                </script>""")
+        elif path == "/soumettre-iframe":
+            self.reply(f'<iframe title="Quiz" width="1000" height="700" '
+                       f'src="http://localhost:{self.server.server_port}/soumettre"></iframe>')
+        elif path == "/soumettre":
+            self.reply("""<h1>Question 10 du test de confirmation</h1>
+                <label><input type="radio" checked>Choix de test</label>
+                <button>Soumettre</button>
+                <script>
+                let submissions = 0;
+                document.querySelector('button').onclick = () => {
+                    if (confirm('Soumettre la réponse à la question ?')) {
+                        ++submissions;
+                        document.body.innerHTML = '<h1>Question 11 · ' + submissions + ' validation</h1>';
+                    }
+                };
                 </script>""")
         elif path == "/cases":
             self.reply("""<textarea readonly>Quel nombre est pair ?</textarea>
@@ -284,7 +319,25 @@ class Fixture(BaseHTTPRequestHandler):
         def click(label):
             return {"action": "click", "target": find(label)["id"]}
 
-        if "Toutes les associations sont confirmées" in text:
+        if "Ouvrir le quiz de raisonnement" in text:
+            self.server.reasoning_requests.append((data, request.get("chat_template_kwargs")))
+            action = click("Ouvrir le quiz de raisonnement")
+        elif "Quiz de raisonnement réussi" in text:
+            action = {"action": "done", "evidence": "Quiz de raisonnement réussi"}
+        elif "Question du quiz de raisonnement" in text:
+            effort = request.get("chat_template_kwargs")
+            self.server.reasoning_requests.append((data, effort))
+            if find("Quatre").get("state") or find("Trois").get("state") and "Réponse incorrecte." not in text:
+                action = click("Soumettre")
+            elif "Réponse incorrecte." in text:
+                action = click("Quatre")
+            else:
+                action = click("Trois")
+        elif "Question 10 du test de confirmation" in text:
+            action = click("Soumettre")
+        elif "Question 11 · 1 validation" in text:
+            action = {"action": "done", "evidence": "Question 11 · 1 validation"}
+        elif "Toutes les associations sont confirmées" in text:
             self.server.match_result = text
             action = {"action": "done", "evidence": "Toutes les associations sont confirmées"}
         elif "Association dans un panneau" in text:
@@ -329,6 +382,7 @@ class Fixture(BaseHTTPRequestHandler):
                 action = {"action": "drag", "source": {"x": 74, "y": 260},
                           "destination": {"x": 320, "y": 264}}
         elif "Question ancienne" in text:
+            self.server.old_question_requests += 1
             self.server.change_question.set()
             time.sleep(0.65)
             action = click("Ancienne réponse")
@@ -442,10 +496,12 @@ class DesktopFlow(unittest.IsolatedAsyncioTestCase):
         self.server.invalid_evidence_checked = False
         self.server.match_requests = []
         self.server.batch_requests = []
+        self.server.reasoning_requests = []
         self.server.diagram_seen = False
         self.server.sign_in_submissions = []
         self.server.match_result = ""
         self.server.change_question = threading.Event()
+        self.server.old_question_requests = 0
         self.server.models_requested = threading.Event()
         self.server.release_models = threading.Event()
         self.server.release_models.set()
@@ -502,10 +558,78 @@ class DesktopFlow(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report.count(("log", "Pair selection · visible change verified.")), 2)
         self.assertEqual([value["percent"] for kind, value in report if kind == "progress"], [30, 100])
         self.assertEqual([kwargs["reasoning_effort"] for _, kwargs in self.server.match_requests],
-                         ["off", "off", "xhigh", "off", "off"])
+                         ["low", "low", "xhigh", "low", "low"])
         recovered, _ = self.server.match_requests[1]
         self.assertIn("Drag had no effect", recovered["recovery"]["try"])
         self.assertIn("category", [item.get("matchSide") for item in recovered["areas"][0]["controls"]])
+
+    async def test_quiz_uses_light_reasoning_and_reviews_a_rejected_answer(self):
+        events = []
+        mission = config.Mission("Raisonnement", self.address + "/raisonnement", mode="auto", max_steps=9)
+        session = Session(mission, lambda _, kind, value: events.append((kind, value)) if kind != "preview" else None)
+        await asyncio.wait_for(session.run(self.settings, False), 45)
+        self.assertEqual(events[-1], ("state", "done"), events)
+        requests = self.server.reasoning_requests
+        self.assertEqual([kwargs["reasoning_effort"] for _, kwargs in requests],
+                         ["off", "low", "low", "xhigh", "low"])
+        self.assertEqual(requests[3][0]["answerReview"]["feedback"], ["réponse incorrecte."])
+        self.assertNotIn("answerReview", requests[4][0])
+
+    async def test_submission_confirmation_and_stale_chrome_session_recover_in_place(self):
+        events = []
+        stale = set()
+        harness = Chrome.harness
+
+        async def unstable(chrome, request, **kwargs):
+            method = request.get("method")
+            sid = request.get("session_id")
+            if method == "Page.getFrameTree" and sid in stale:
+                raise RuntimeError("Session with given id not found")
+            reply = await harness(chrome, request, **kwargs)
+            if method == "Page.handleJavaScriptDialog":
+                stale.update(chrome.sessions.values())
+            return reply
+
+        mission = config.Mission("Confirmation", self.address + "/soumettre-iframe", mode="auto", max_steps=6,
+                                 extra_sites=f"http://localhost:{self.server.server_port}")
+        session = Session(mission, lambda _, kind, value: events.append((kind, value)) if kind != "preview" else None)
+        with patch.object(Chrome, "harness", unstable):
+            await asyncio.wait_for(session.run(self.settings, False), 50)
+        self.assertEqual(events[-1], ("state", "done"), events)
+        self.assertIn(("log", "Confirmed the quiz submission in Chrome."), events)
+        self.assertIn(("log", "Chrome recovered · rereading the current tab."), events)
+        self.assertNotIn(("state", "login"), events)
+
+    async def test_continue_automation_recovers_when_the_open_quiz_cannot_be_read(self):
+        events = []
+        mission = config.Mission("Reprise", self.address + "/cases", mode="auto", max_steps=8)
+        session = Session(mission, lambda _, kind, value: events.append((kind, value)) if kind != "preview" else None)
+        inspect = session.inspect_credentials
+        attempts = 0
+
+        async def flaky(page):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise BrowserError("Chrome could not read the open quiz.")
+            await inspect(page)
+
+        with patch.object(session, "inspect_credentials", flaky):
+            task = asyncio.create_task(session.run(self.settings, True))
+            try:
+                async with asyncio.timeout(45):
+                    while session.manual_frame is None and not task.done():
+                        await asyncio.sleep(.05)
+                    self.assertIsNotNone(session.lock)
+                    session.lock.set()
+                    await task
+            finally:
+                if not task.done():
+                    task.cancel()
+                    await task
+        self.assertEqual(events[-1], ("state", "done"), events)
+        self.assertEqual(attempts, 2)
+        self.assertIn(("log", "Refreshing the Chrome connection before resuming the open quiz."), events)
 
     async def test_offscreen_matching_batch_and_live_ai(self):
         events = []
@@ -515,6 +639,7 @@ class DesktopFlow(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(session.run(self.settings, False), 45)
         self.assertEqual(events[-1], ("state", "done"), events)
         self.assertEqual(len(self.server.batch_requests), 3)
+        self.assertEqual(self.server.match_requests, [])
         self.assertTrue(self.server.diagram_seen)
         self.assertTrue(any(kind == "turn" and value["status"] == "Receiving" and value["reasoning"]
                             for kind, value in events))
@@ -549,6 +674,25 @@ class DesktopFlow(unittest.IsolatedAsyncioTestCase):
         report = [entry for entry in events if entry[0] != "preview"]
         self.assertEqual(report[-1], ("state", "done"), report)
         self.assertTrue(any("changed during analysis" in msg for kind, msg in report if kind == "warning"))
+
+    async def test_question_change_while_capturing_omits_the_old_question_from_the_request(self):
+        events = []
+        job = config.Mission("Transition", self.address + "/tour", mode="auto", max_steps=7)
+        session = Session(job, lambda _, kind, value: events.append((kind, value)) if kind != "preview" else None)
+        capture = Tab.screenshot
+
+        async def change_before_capture(tab):
+            if asyncio.current_task() is task and not self.server.change_question.is_set():
+                self.server.change_question.set()
+                await asyncio.sleep(.25)
+            return await capture(tab)
+
+        with patch.object(Tab, "screenshot", change_before_capture):
+            task = asyncio.create_task(session.run(self.settings, False))
+            await asyncio.wait_for(task, 45)
+        self.assertEqual(events[-1], ("state", "done"), events)
+        self.assertEqual(self.server.old_question_requests, 0)
+        self.assertIn(("warning", "The page changed while taking the screenshot."), events)
 
     async def test_ai_queue_records_waiting_cancellation_and_http_status(self):
         snapshots = []

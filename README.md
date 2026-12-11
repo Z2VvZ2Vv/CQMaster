@@ -18,7 +18,7 @@ Open **Settings**, enter the local API address, and select **Discover models**. 
 
 The default address is `http://pop-os-comfyui.tail917fd3.ts.net:8080`. Windows must be able to reach it over your Tailscale network. CQMaster sends a Chrome screenshot with each decision, so the selected model must accept images.
 
-CQMaster starts with reasoning off. After two failed actions in a row or a reported obstacle, it makes one `xhigh` request before offering control in the Chrome panel. Successful actions return the session to fast mode. When the API rejects a reasoning setting, CQMaster records the fallback in **Advanced Logs**.
+CQMaster uses fast mode for navigation and light reasoning (`low`) for quiz answers. It requests `xhigh` when the model flags uncertainty, when the quiz reports a wrong answer, or when several browser actions fail to make progress. When the API rejects a reasoning setting, CQMaster records the fallback in **Advanced Logs**.
 
 ## Run a quiz
 
@@ -29,6 +29,8 @@ CQMaster starts with reasoning off. After two failed actions in a row or a repor
 In **Edit session**, open **Sign-in credentials** to save a username and password. NetAcad courses use `https://auth.netacad.com` by default. For other providers, enter the separate sign-in address if needed. With **Start**, CQMaster can fill and submit an email page followed by a password page, then continue when the quiz loads. If the site asks for verification or needs manual input, use the Chrome panel and select **Continue automation** when back on the quiz. **Fill saved sign-in** is also available in the manual Chrome panel. Windows encrypts the credentials for the current Windows user.
 
 Set **Wait before validating an answer** in the session settings to delay automated submissions. CQMaster shows the countdown in the Chrome panel and rereads the question if it changes before validation.
+
+If Chrome loses its connection after a quiz submission, CQMaster reconnects to the open tab and reads it again. **Continue automation** also refreshes the connection if the first check cannot read the page.
 
 To delete a session, stop it first if it is running, then select **Edit**, **Delete session**, and confirm. CQMaster removes the session and its saved Chrome profile from the PC.
 
