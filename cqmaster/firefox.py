@@ -113,7 +113,7 @@ class Firefox:
             raise BrowserSetupError("Firefox was not found. Install Firefox or keep the Firefox folder alongside CQMaster.exe.")
         process = browser = None
         try:
-            extension = await addon_payload()
+            extension = await addon_payload() if os.environ.get("CQMASTER_FIREFOX_UBLOCK") == "1" else None
             profile = profile.resolve()
             profile.mkdir(parents=True, exist_ok=True)
             (profile / "user.js").write_text('user_pref("browser.shell.checkDefaultBrowser", false);\n'
@@ -138,13 +138,15 @@ class Firefox:
                 socket = await connect(f"ws://127.0.0.1:{int(match[1])}/session", max_size=32 * 1024 * 1024,
                                        open_timeout=5, close_timeout=1, proxy=None)
                 browser = cls(process, socket)
-                await browser.send("session.new", {"capabilities": {"alwaysMatch": {"unhandledPromptBehavior": {"default": "ignore"}}}})
+                session = await browser.send("session.new", {"capabilities": {"alwaysMatch": {"unhandledPromptBehavior": {"default": "ignore"}}}})
+                browser.version = session["capabilities"]["browserVersion"]
                 await browser.send("session.subscribe", {"events": ["browsingContext.userPromptOpened",
                                                                      "browsingContext.userPromptClosed"]})
                 await browser.send("browser.setDownloadBehavior", {"downloadBehavior": {"type": "denied"}})
-                installed = await browser.send("webExtension.install", {"extensionData": {"type": "base64", "value": extension}})
-                if installed.get("extension") != ADDON_ID:
-                    raise BrowserSetupError("Firefox could not load uBlock Origin.")
+                if extension:
+                    installed = await browser.send("webExtension.install", {"extensionData": {"type": "base64", "value": extension}}, timeout=12)
+                    if installed.get("extension") != ADDON_ID:
+                        raise BrowserSetupError("Firefox could not load uBlock Origin.")
             return browser
         except BaseException as exc:
             if browser:
@@ -375,6 +377,37 @@ class FirefoxTab(Tab):
         target, end = await self.pointer_context(end_x, end_y)
         if context != target:
             raise BrowserError("Firefox can drag between controls in the same quiz frame.")
+        frame = FirefoxFrame(self.chrome, context, "", "", None)
+        # Headless Gecko can emit dragover but omit drop on pointerUp. For an
+        # explicit HTML draggable, carry the same DataTransfer through the DOM
+        # sequence and honor the destination's dragover acceptance.
+        completed = await frame.evaluate(f"""(() => {{
+            const hit = (x, y) => {{
+                let el = document.elementFromPoint(x, y);
+                while (el?.shadowRoot) {{
+                    const inner = el.shadowRoot.elementFromPoint(x, y);
+                    if (!inner || inner === el) break;
+                    el = inner;
+                }}
+                return el;
+            }};
+            const source = hit({start["x"]}, {start["y"]})?.closest('[draggable="true"]');
+            const destination = hit({end["x"]}, {end["y"]});
+            if (!source || !destination) return false;
+            const dataTransfer = new DataTransfer();
+            const fire = (el, type, x, y) => el.dispatchEvent(new DragEvent(type, {{
+                bubbles: true, cancelable: true, composed: true, dataTransfer, clientX: x, clientY: y
+            }}));
+            if (fire(source, 'dragstart', {start["x"]}, {start["y"]})) {{
+                fire(destination, 'dragenter', {end["x"]}, {end["y"]});
+                if (!fire(destination, 'dragover', {end["x"]}, {end["y"]}))
+                    fire(destination, 'drop', {end["x"]}, {end["y"]});
+                fire(source, 'dragend', {end["x"]}, {end["y"]});
+            }}
+            return true;
+        }})()""", await frame.world())
+        if completed:
+            return
         await self.actions("pointer", [{"type": "pointerMove", **start}, {"type": "pointerDown", "button": 0},
                                        {"type": "pointerMove", "duration": 320, **end},
                                        {"type": "pointerUp", "button": 0}], context=context)

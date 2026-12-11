@@ -117,20 +117,25 @@ class ChromePipe:
         raise OSError("Chrome closed before loading the extension.")
 
     def running(self):
-        return _winapi.WaitForSingleObject(self.process, 0) == _winapi.WAIT_TIMEOUT
+        process = self.process
+        return process is not None and _winapi.WaitForSingleObject(process, 0) == _winapi.WAIT_TIMEOUT
 
     def close(self):
+        process = self.process
+        if process is None:
+            return
         try:
             self.writer.close()
-            if _winapi.WaitForSingleObject(self.process, 4000) == _winapi.WAIT_TIMEOUT:
+            if _winapi.WaitForSingleObject(process, 4000) == _winapi.WAIT_TIMEOUT:
                 try:
-                    _winapi.TerminateProcess(self.process, 1)
+                    _winapi.TerminateProcess(process, 1)
                 except PermissionError:
                     if self.running():
                         raise
-                _winapi.WaitForSingleObject(self.process, 4000)
+                _winapi.WaitForSingleObject(process, 4000)
         finally:
             try:
                 self.reader.close()
             finally:
-                _winapi.CloseHandle(self.process)
+                self.process = None
+                _winapi.CloseHandle(process)

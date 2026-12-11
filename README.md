@@ -4,13 +4,13 @@ CQMaster is a Windows app that runs quizzes using an OpenAI-compatible API. Each
 
 ## Launch
 
-Double-click `dist\CQMaster.exe`. CQMaster prefers Firefox and controls it through [Mozilla WebDriver BiDi](https://developer.mozilla.org/en-US/docs/Web/WebDriver/How_to/Create_BiDi_connection). It can use an installed Firefox or the copy in the `Firefox` directory beside the executable. When Firefox is absent, it uses Google Chrome through [Browser Use 1.0.12](https://pypi.org/project/browser-use/1.0.12/). Microsoft Edge WebView2 displays the desktop interface.
+Double-click `dist\CQMaster.exe`. Chrome is the provisional default for the NetAcad comparison and uses Browser Use 1.0.12. If Chrome is unavailable, CQMaster can use Firefox via WebDriver BiDi. Firefox can be installed system-wide or kept in the `Firefox` folder next to the executable. Microsoft Edge WebView2 displays the desktop interface.
 
 To run from source, double-click `CQMaster.cmd`. If the executable is missing, the launcher uses Python 3.11 or later and installs dependencies in `.venv` on first launch.
 
 To share CQMaster with another Windows x64 PC, copy `dist\CQMaster.exe` and its `Firefox` directory if present. The executable bundles Python and Python.NET. The destination PC also needs the WebView2 Runtime and a supported browser.
 
-CQMaster loads signed [uBlock Origin](https://addons.mozilla.org/en-US/firefox/addon/ublock-origin/) in Firefox and [uBlock Origin Lite](https://github.com/uBlockOrigin/uBOL-home) in Chrome. Browser profiles and saved cookies are separate, so the first Firefox run can require signing in again.
+Chrome loads uBlock Origin Lite. Firefox starts with its normal request handling. Set `CQMASTER_FIREFOX_UBLOCK=1` before launch to enable the signed uBlock Origin extension in Firefox. Browser profiles and saved cookies are separate, so the first Firefox run can require signing in again.
 
 ## Connect your model
 
@@ -23,8 +23,8 @@ CQMaster uses fast mode for navigation and light reasoning (`low`) for quiz answ
 ## Run a quiz
 
 1. Select **New session** and enter a name, starting address, and goal. **Auto** stops at the result of one quiz or at its step limit. **Goal** follows the requested objective and shows an estimate of overall progress when the course provides enough evidence. CQMaster shows 100% once it verifies the result.
-2. Select **Start** to begin automation or **Open Firefox** to use the page manually first. When a sign-in or verification interrupts automation, finish it in the browser panel and select **Continue automation** once the quiz is visible.
-3. Use a separate session for each account. **Control Firefox** pauses automation so you can click, scroll, drag, type, or switch tabs in the panel. **Resume automation** rereads the current page. **Stop** closes that session’s browser process.
+2. Select **Start** to begin automation or **Open Chrome** or **Open Firefox** to use the page manually first. When a sign-in or verification interrupts automation, finish it in the browser panel and select **Continue automation** once the quiz is visible.
+3. Use a separate session for each account. **Control Chrome** or **Control Firefox** pauses automation so you can click, scroll, drag, type, or switch tabs in the panel. **Resume automation** rereads the current page. **Stop** closes that session’s browser process.
 
 In **Edit session**, open **Sign-in credentials** to save a username and password. NetAcad courses use `https://auth.netacad.com` by default. For other providers, enter the separate sign-in address if needed. With **Start**, CQMaster can fill and submit an email page followed by a password page, then continue when the quiz loads. If the site asks for verification or needs manual input, use the browser panel and select **Continue automation** when back on the quiz. **Fill saved sign-in** is also available in the manual browser panel. Windows encrypts the credentials for the current Windows user.
 
@@ -42,7 +42,15 @@ Add extra course addresses in the session’s **Advanced options** if a course s
 
 CQMaster sends one AI request at a time by default. Change **Simultaneous AI requests** in **Settings** if your server handles more concurrent work. Chrome sessions can run in parallel while they share those request slots.
 
-Configuration, Chrome profiles, and the rotating `CQMaster.log` file are stored in `%LOCALAPPDATA%\CQMaster`. Screenshots, session notes, and the activity lists are kept in memory. Server and model settings apply to new sessions, and changes to the queue limit apply to the current queue.
+Configuration, browser profiles, question history and the rotating `CQMaster.log` file are stored in `%LOCALAPPDATA%\CQMaster`. Screenshots and raw AI conversations are kept in memory. Server and model settings apply to new sessions, and changes to the queue limit apply to the current queue.
+
+## Browser diagnostics
+
+Open **Advanced Logs → Open diagnostic logs**. Each application launch writes a dated file to `%TEMP%\CQMaster`. It includes the executable fingerprint, browser version, mission ID, quiz actions, selected labels, submission outcomes, recovery attempts and timings. It may contain course text and server names. The activity log excludes screenshots, credentials and raw AI conversations.
+
+For comparable NetAcad runs, close CQMaster and launch `.\CQMaster.cmd chrome` or `.\CQMaster.cmd firefox` from PowerShell in this folder. Use a separate new mission for each replay with the same model and settings. Keep the two log files per browser. Question history persists inside each mission profile and is removed when you delete the mission.
+
+Add `large` as a second argument, for example `.\CQMaster.cmd chrome large`, to give the quiz and the AI a 1600 × 1000 viewport. Use the same viewport for each comparison run.
 
 ## Build the executable on Windows
 
@@ -60,4 +68,4 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
-The tests use Chrome and a local mock server. They cover scoring, separate profiles, both quiz modes, sign-in, live responses, matching, drag and drop, changing questions, manual control, and the request queue.
+The tests use a local mock server and Chrome by default. Set `CQMASTER_FIREFOX` to a Firefox executable to include the embedded Firefox quiz test. Set `CQMASTER_TEST_BROWSER=firefox` to run a shared browser test case under Firefox. Coverage includes scoring, separate profiles, quiz modes, sign-in, matching, drag and drop, changing questions, manual control, question history, and the request queue.

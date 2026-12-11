@@ -3,9 +3,13 @@ import base64
 from collections import defaultdict, deque
 from concurrent.futures import CancelledError, TimeoutError
 import ctypes
+import hashlib
 from dataclasses import asdict, replace
 from datetime import datetime
 import logging
+import os
+import sys
+import tempfile
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 import shutil
@@ -72,6 +76,8 @@ class Desktop:
 
     def _event(self, session, kind, value):
         with self._lock:
+            if kind in {"state", "phase", "step", "intervention", "progress"}:
+                ACTIVITY.info("[%s] %s %s", session, kind, value)
             if kind == "state":
                 self._states[session] = value
             elif kind == "turn":
@@ -89,9 +95,8 @@ class Desktop:
                     self._logs[session].append(row)
                 if kind == "ai":
                     self._ai_log.append(row)
-                if kind != "note":
-                    count = {"warning": logging.WARNING, "error": logging.ERROR}
-                    ACTIVITY.log(count.get(level, logging.INFO), "[%s] [%s] %s", area, session or "Settings", message)
+                count = {"warning": logging.WARNING, "error": logging.ERROR}
+                ACTIVITY.log(count.get(level, logging.INFO), "[%s] [%s] %s", area, session or "Settings", message)
             elif kind == "queue":
                 self._queue = value
             elif kind == "step":
@@ -318,6 +323,9 @@ class Desktop:
             request.cancel()
             return {"error": "Chrome is taking too long to respond."}
 
+    def open_diagnostic_logs(self):
+        os.startfile(str(Path(tempfile.gettempdir()) / "CQMaster"))
+
     def _close(self):
         try:
             self._runtime.shutdown().result(timeout=12)
@@ -332,8 +340,18 @@ def main():
     try:
         DATA_DIR.mkdir(parents=True, exist_ok=True)
         handler = RotatingFileHandler(DATA_DIR / "CQMaster.log", maxBytes=512_000, backupCount=2, encoding="utf-8")
-        logging.basicConfig(handlers=[handler], level=logging.WARNING,
+        folder = Path(tempfile.gettempdir()) / "CQMaster"
+        folder.mkdir(exist_ok=True)
+        path = folder / f"CQMaster-{datetime.now():%Y%m%d-%H%M%S}-{os.getpid()}.log"
+        logging.basicConfig(handlers=[handler, logging.FileHandler(path, encoding="utf-8")], level=logging.WARNING,
                             format="%(asctime)s %(levelname)s %(message)s")
+        logging.getLogger("cqmaster").setLevel(logging.INFO)
+        if getattr(sys, "frozen", False):
+            with open(sys.executable, "rb") as binary:
+                build = hashlib.file_digest(binary, "sha256").hexdigest()
+        else:
+            build = "source"
+        ACTIVITY.info("CQMaster build=%s diagnostics=%s", build, path)
         desktop = Desktop()
         webview.settings["OPEN_EXTERNAL_LINKS_IN_BROWSER"] = False
         webview.create_window("CQMaster", str(ASSETS / "index.html"), js_api=desktop, width=1280, height=850,

@@ -188,9 +188,31 @@
     const feedback = all('[role=alert],[role=status],[aria-live],[aria-label]')
         .filter(el => visible(el) && !el.closest('[aria-hidden=true],[inert]'))
         .map(el => name(el)).filter(Boolean).slice(0, 100);
+    const questionIds = [...new Set(all('[data-question-id],[data-item-id]').filter(visible)
+        .map(el => el.dataset.questionId || el.dataset.itemId).filter(Boolean))];
+    const prompt = all('[data-question-text],.question-text,legend,h1,h2,h3,p,textarea[readonly]').filter(el =>
+        (!columns || el.getBoundingClientRect().top <= columns.start) &&
+        visible(el) && !el.closest('nav,[role=navigation],[role=status],[role=alert],[aria-live]'))
+        .map(el => compact(el.value || el.innerText, 1200)).filter(Boolean);
+    // Educational players also render the stem as unlabelled divs or spans.
+    const firstChoice = elements.map(({control}) => control).find(el =>
+        el.matches('input[type=checkbox],input[type=radio],select,[role=radio],[role=checkbox]'));
+    if (firstChoice) {
+        const scope = firstChoice.closest('fieldset,form,[role=group],main') || firstChoice.getRootNode();
+        const walker = document.createTreeWalker(scope, NodeFilter.SHOW_TEXT);
+        for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+            if (!(node.compareDocumentPosition(firstChoice) & Node.DOCUMENT_POSITION_FOLLOWING)) break;
+            const el = node.parentElement;
+            if (!el || el.closest('script,style,nav,header,aside,label,button,a,[aria-live],[role=status],[role=alert]') ||
+                !visible(el)) continue;
+            const line = compact(node.textContent, 1200);
+            if (line && !prompt.includes(line)) prompt.push(line);
+        }
+    }
     return {
         elements, scrollElements, figures,
-        data: {auth, controls, matching: Boolean(columns), progress, scrollRegions, feedback,
+        data: {auth, controls, matching: Boolean(columns), progress, scrollRegions, feedback, prompt,
+            questionId: questionIds.length === 1 ? questionIds[0] : null,
             headings: all('h1,h2,h3,h4,legend,[role=heading]').filter(visible)
                 .map(el => name(el)).slice(0, 60),
             images, text,

@@ -14,10 +14,11 @@ from uuid import uuid4
 
 from . import config
 from .ai_queue import AIQueue
-from .chrome import BrowserError, BrowserSetupError, Chrome, DocumentChanged, VIEWPORT
+from .chrome import BrowserError, BrowserSetupError, Chrome, DocumentChanged, VIEWPORT, chrome_executable
 from .driver import BrowserIntervention, NeedUser, NoVisibleEffect, Observation, PageChanged, picture_changed, readable_url
 from .firefox import Firefox, firefox_executable
 from .login import fill_form, sign_in_origins
+from .memory import QuestionMemory
 from .model import InvalidAction, LocalModel, ModelError
 
 
@@ -39,7 +40,12 @@ def browser_name():
     requested = os.environ.get("CQMASTER_BROWSER", "").lower()
     if requested in {"firefox", "chrome"}:
         return requested.title()
-    return "Firefox" if firefox_executable() else "Chrome"
+    try:
+        chrome_executable()
+    except BrowserSetupError:
+        if firefox_executable():
+            return "Firefox"
+    return "Chrome"
 
 
 class Session:
@@ -61,8 +67,6 @@ class Session:
         self.checkpoint = mission.url
         self.progress = None
         self.cookies = []
-        self.reload_attempted = False
-        self.draft_tab = None
         self.browser_name = browser_name()
 
     def event(self, kind, value):
@@ -74,9 +78,14 @@ class Session:
         profile = config.DATA_DIR / "profils" / self.mission.id
         if self.browser_name == "Firefox":
             context = await Firefox.open(profile / "firefox", headless=True)
-            self.event("log", "Firefox connected via WebDriver BiDi · uBlock Origin loaded.")
+            self.event("log", f"Browser version · Firefox {context.version}")
+            addon = "loaded" if os.environ.get("CQMASTER_FIREFOX_UBLOCK") == "1" else "off"
+            self.event("log", f"Firefox connected via WebDriver BiDi · uBlock Origin {addon}.")
             return context
         context = await Chrome.open(profile, headless=True)
+        with suppress(BrowserError):
+            product = await context.command("Browser.getVersion")
+            self.event("log", f"Browser version · {product.get('product', 'Chrome')}")
         self.event("log", f"Browser Use {version('browser-use')} connected to Chrome · uBlock Origin Lite loaded.")
         return context
 
@@ -104,7 +113,7 @@ class Session:
             self.event("state", state)
         else:
             self.event("intervention", None)
-            self.event("phase", "Reading the page")
+            self.event("phase", "Checking the current question")
             self.event("state", "running")
             self.gate.set()
 
@@ -194,25 +203,8 @@ class Session:
                            "Refreshing Chrome’s debugging sessions.")
             await context.refresh_sessions(reconnect=reconnect)
             return False
-        if not unreadable:
-            return False
-        if self.reload_attempted:
-            self.event("log", "Chrome has already reloaded during this run. Retrying in the current tab.")
-            return False
-        if failed_page is not None and self.draft_tab == failed_page.target:
-            self.event("log", "Keeping the selected answers. Retrying without reloading the quiz.")
-            return False
-        revision = self.revision
-        page, _ = await self.active_page(context)
-        if page is None or page != failed_page or not self.can_read_course(page.url):
-            return False
-        dialog, _ = await page.pending_dialog(strict=True)
-        if dialog:
-            raise BrowserIntervention("Chrome is waiting for a site dialog. Respond in the Chrome panel to continue.")
-        self.event("phase", "Reloading the open quiz tab")
-        self.event("log", "Chrome still cannot read the quiz. Attempting to reload the same tab.")
-        self.reload_attempted = True
-        return await page.reload_for_recovery(lambda: revision == self.revision)
+        self.event("log", "Keeping the open quiz and its answers. Retrying in the same tab.")
+        return False
 
     async def confirm_submission(self, page, pending):
         if not pending or pending[:2] != (page.target, self.revision):
@@ -227,7 +219,6 @@ class Session:
         if session is None:
             session = await page.chrome.session(page.target)
         await page.chrome.command("Page.handleJavaScriptDialog", {"accept": True}, session=session, timeout=2)
-        self.draft_tab = None
         self.event("log", "Confirmed the quiz submission in Chrome.")
         return True
 
@@ -286,12 +277,11 @@ class Session:
         self.event("preview", None)
         mode = "Goal" if self.mission.mode == "goal" else "Auto"
         host = urlsplit(self.checkpoint).netloc
-        self.event("log", f"Session starting · {mode} mode · {host}")
+        self.event("log", f"Session starting · {mode} mode · {host} · "
+                          f"{VIEWPORT['width']} × {VIEWPORT['height']}")
         try:
             try:
                 context = self.context = await self.open_browser()
-                self.reload_attempted = False
-                self.draft_tab = None
                 self.target = None
                 self.seen_targets.clear()
                 await context.restore_cookies(self.cookies)
@@ -356,28 +346,28 @@ class Session:
     async def preview(self, context):
         previous = None
         while context.running():
+            # Automatic mode publishes the same screenshot used for the AI decision.
+            # Only manual control needs an independent stream of frames.
+            if self.manual_mode is None:
+                await asyncio.sleep(.2)
+                continue
             with suppress(BrowserError):
                 revision = self.revision
                 page, _ = await self.active_page(context)
-                manual = self.manual_mode is not None
-                if page and (manual or self.mission.allows(page.url)):
-                    document = await page.document_id() if manual else None
+                if page:
+                    document = await page.document_id()
                     image = await page.screenshot()
                     current, tabs = await self.active_page(context)
-                    if image is not None and page == current and revision == self.revision:
-                        if manual:
-                            if document == await page.document_id() and revision == self.revision:
-                                if self.manual_frame is None or self.manual_frame[:2] != (page, document):
-                                    self.manual_frame = page, document, uuid4().hex
-                                metadata = {"token": self.manual_frame[2], "target": page.target,
-                                            "tabs": [{"id": tab.target, "label": readable_url(tab.url)} for tab in tabs]}
-                                if (metadata, image) != previous:
-                                    self.event("browser", (image, metadata))
-                                    previous = metadata, image
-                        elif (revision, image) != previous:
-                            self.event("preview", image)
-                            previous = revision, image
-            await asyncio.sleep(0.25 if self.manual_mode else 1.1)
+                    if (image and page == current and document == await page.document_id()
+                            and revision == self.revision):
+                        if self.manual_frame is None or self.manual_frame[:2] != (page, document):
+                            self.manual_frame = page, document, uuid4().hex
+                        metadata = {"token": self.manual_frame[2], "target": page.target,
+                                    "tabs": [{"id": tab.target, "label": readable_url(tab.url)} for tab in tabs]}
+                        if (metadata, image) != previous:
+                            self.event("browser", (image, metadata))
+                            previous = metadata, image
+            await asyncio.sleep(.25)
 
     async def delay_submission(self, revision):
         clock = asyncio.get_running_loop().time
@@ -429,6 +419,10 @@ class Session:
             return {}
 
     async def drive(self, context, model):
+        memory = QuestionMemory(self.mission)
+        pending_key = None
+        pending_since = None
+        last_error = ""
         history = deque(maxlen=12)
         repeat = deque(maxlen=24)
         attempts = deque(maxlen=6)
@@ -447,7 +441,7 @@ class Session:
         step_limit = self.mission.max_steps
         goal_mode = self.mission.mode == "goal"
         step = 1
-        while goal_mode or step <= step_limit:
+        while goal_mode or step <= step_limit or pending_key:
             await self.gate.wait()
             revision = self.revision
             page = observation = None
@@ -480,22 +474,56 @@ class Session:
                 observation = Observation(page, self.mission)
                 self.event("phase", "Reading the page")
                 reading = True
+                started = clock()
                 frames = await observation.read()
-                reading = False
-                self.draft_tab = page.target if observation.has_selected_answer() else None
+                LOG.info("[%s] DOM read %.0f ms", self.mission.id, (clock() - started) * 1000)
                 self.checkpoint = page.url
-                if read_failures:
-                    self.event("log", "Chrome recovered · read the current quiz tab.")
-                    read_failures = 0
                 self.event("step", (step, step_limit))
+                started = clock()
                 image = await page.screenshot()
+                LOG.info("[%s] screenshot %.0f ms", self.mission.id, (clock() - started) * 1000)
                 if not image:
-                    raise InvalidAction("The question screenshot is unavailable. Retrying.")
+                    raise BrowserError("The question screenshot is unavailable. Retrying.")
                 illustrations = await observation.illustrations()
                 if (await self.active_page(context))[0] != page or await observation.changed():
                     raise PageChanged("The page changed while taking the screenshot.")
                 if revision != self.revision:
                     continue
+                if read_failures:
+                    self.event("log", "Chrome recovered · read the current quiz tab.")
+                    read_failures = 0
+                reading = False
+                key = observation.question_key(illustrations)
+                if revision and getattr(self, "reported_revision", None) != revision:
+                    self.reported_revision = revision
+                    self.event("log", "Current quiz verified · " + next(
+                        (h for _, _, data in reversed(observation.readings.values()) for h in data["headings"]),
+                        "page controls ready"))
+                feedback_now = observation.submission_feedback()
+                if pending_key:
+                    record = memory.records[pending_key][-1]
+                    signals = sorted(feedback_now - set(record.get("baseline", [])))
+                    if signals or key != pending_key and (key or feedback_now):
+                        memory.record(pending_key, {"status": "observed", "feedback": signals,
+                                                    "nextQuestion": key != pending_key})
+                        elapsed = (clock() - pending_since) * 1000
+                        self.event("log", f"Submission effect observed after {elapsed:.0f} ms.")
+                        pending_key = None
+                    elif clock() - pending_since < 6:
+                        await asyncio.sleep(.25)
+                        continue
+                records = memory.records.get(key, [])
+                if records and records[-1].get("status") == "pending":
+                    signals = sorted(feedback_now - set(records[-1].get("baseline", [])))
+                    if signals:
+                        memory.record(key, {"status": "observed", "feedback": signals})
+                        pending_key = None
+                    else:
+                        await self.login(context, "Submission was attempted, but its outcome is unknown. "
+                                         "Check the open quiz and continue after the site responds.")
+                        continue
+                if not goal_mode and step > step_limit:
+                    break
                 self.event("preview", image)
                 goal = self.mission.goal or config.GOALS[self.mission.mode]
                 screen = self.signature(frames)
@@ -526,6 +554,8 @@ class Session:
                     self.event("log", "Repeated actions made no progress · requesting xhigh reasoning.")
                 drag_rejected = screen in rejected_drags
                 context_data = {"mode": self.mission.mode, "goal": goal, "recentHistory": list(history), "areas": frames}
+                if records:
+                    context_data["questionMemory"] = records[-12:]
                 if review:
                     context_data["answerReview"] = review[1]
                 if goal_mode and self.progress:
@@ -536,8 +566,11 @@ class Session:
                     )}
                 asked_model = True
                 review_request = None
+                started = clock()
                 action = await model.decide(context_data, image, retry_note, step=step, effort=effort,
                                             illustrations=illustrations)
+                LOG.info("[%s] AI decision %.0f ms action=%s", self.mission.id,
+                         (clock() - started) * 1000, action["action"])
                 await self.gate.wait()
                 if revision != self.revision:
                     continue
@@ -583,7 +616,7 @@ class Session:
                         continue
                 if kind == "drag":
                     pair = observation.matching_ids(action)
-                    if pair and (drag_rejected or not observation.native_drag(action)):
+                    if pair:
                         kind = "pair"
                         action = {"action": kind, "source": pair[0], "destination": pair[1]}
                         note = ""
@@ -612,11 +645,40 @@ class Session:
                                         "match": "Matching the choices"}.get(kind, "Applying the action"))
                     if answer:
                         feedback_pending = (revision, clock() + 8, feedback)
-                        if not submit:
-                            self.draft_tab = page.target
-                    if submit:
+                    choices = observation.action_choices(action)
+                    LOG.info("[%s] question=%s action=%s choices=%s selected=%s", self.mission.id, key, kind,
+                             choices, observation.selected_choices())
+
+                    def begin_submission():
+                        nonlocal pending_key, pending_since, submission_pending
+                        if revision != self.revision:
+                            raise PageChanged("Control changed before submission.")
+                        pending_key = key
+                        pending_since = clock()
+                        memory.record(key, {"status": "pending", "baseline": sorted(feedback_now),
+                                            "selected": observation.selected_choices()})
                         submission_pending = (page.target, revision, clock() + 15)
-                    await observation.act(action, lambda: revision == self.revision)
+
+                    started = clock()
+                    if submit:
+                        dispatch = asyncio.create_task(observation.act(action, lambda: revision == self.revision,
+                                                                       before_click=begin_submission))
+                        try:
+                            while not dispatch.done():
+                                await asyncio.wait({dispatch}, timeout=.15)
+                                if submission_pending and not dispatch.done() and await self.confirm_submission(page, submission_pending):
+                                    submission_pending = None
+                            await dispatch
+                        finally:
+                            if not dispatch.done():
+                                dispatch.cancel()
+                                await asyncio.gather(dispatch, return_exceptions=True)
+                    else:
+                        await observation.act(action, lambda: revision == self.revision)
+                    LOG.info("[%s] browser action %s %.0f ms question=%s", self.mission.id, kind,
+                             (clock() - started) * 1000, key)
+                    if answer and not submit and kind != "drag":
+                        memory.record(key, {"action": kind, "choices": choices})
                     if submit and revision == self.revision and await self.confirm_submission(page, submission_pending):
                         submission_pending = None
                 if revision != self.revision:
@@ -629,6 +691,7 @@ class Session:
                     await observation.verify_effect(current_image, "The drag produced no visible change.")
                     if revision != self.revision:
                         continue
+                    memory.record(key, {"action": kind, "choices": choices})
                     result["observedResult"] = "The page changed after the drop. Check the placement and site feedback."
                     self.event("log", "Drag and drop · visible change verified.")
                 elif kind in {"match", "pair"}:
@@ -645,7 +708,8 @@ class Session:
                     await observation.verify_effect(image, "The matching choice showed no visible response.")
                     if revision != self.revision:
                         continue
-                history.append(result)
+                if not submit:
+                    history.append(result)
                 if note:
                     self.event("note", note)
                 failures = 0
@@ -658,7 +722,7 @@ class Session:
             except (PageChanged, DocumentChanged) as exc:
                 self.event("warning", str(exc))
                 failures = 0
-                read_failures = action_failures = 0
+                action_failures = 0
                 attempts.clear()
                 retry_note = ""
             except ModelError as exc:
@@ -669,6 +733,7 @@ class Session:
             except BrowserError as exc:
                 if revision != self.revision:
                     continue
+                last_error = str(exc)
                 if reading:
                     if page != failed_read_page:
                         read_failures = 0
@@ -678,7 +743,7 @@ class Session:
                 else:
                     action_failures += 1
                     technical_attempt = action_failures
-                LOG.warning("Chrome %s failed (attempt %s): %s", "read" if reading else "interaction",
+                LOG.warning("[%s] %s %s failed (attempt %s): %s", self.mission.id, self.browser_name, "read" if reading else "interaction",
                             technical_attempt, exc)
                 self.event("warning", str(exc))
             except InvalidAction as exc:
@@ -710,18 +775,7 @@ class Session:
                             if page is not None and await self.confirm_submission(page, submission_pending):
                                 submission_pending = None
                             else:
-                                reloaded = await self.recover_chrome(context, technical_attempt, page, unreadable=reading)
-                                if reloaded:
-                                    submission_pending = None
-                                    feedback_pending = review_request = None
-                                    failures = 0
-                                    retry_note = ""
-                                    repeat.clear()
-                                    attempts.clear()
-                                    failed_gestures.clear()
-                                    rejected_drags.clear()
-                                    reviewed.clear()
-                                    deliberated.clear()
+                                await self.recover_chrome(context, technical_attempt, page, unreadable=reading)
                     except BrowserIntervention as exc:
                         intervention = str(exc)
                     except BrowserError as exc:
@@ -733,6 +787,7 @@ class Session:
                 else:
                     intervention = ("Chrome still cannot read the open quiz after automatic recovery." if reading else
                                     "Chrome can read the quiz, but the current action still fails after retrying.")
+                    intervention += " " + last_error
             if intervention:
                 if revision == self.revision:
                     await self.login(context, intervention, automatic=sign_in)

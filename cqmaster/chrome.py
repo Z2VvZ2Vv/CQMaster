@@ -17,7 +17,8 @@ from .chrome_pipe import ChromePipe
 
 
 LOG = logging.getLogger(__name__)
-VIEWPORT = {"width": 1280, "height": 800}
+VIEWPORT = ({"width": 1600, "height": 1000} if os.environ.get("CQMASTER_LARGE_VIEWPORT") == "1"
+            else {"width": 1280, "height": 800})
 PAGE_KEYS = {
     "Backspace": 8, "Tab": 9, "Enter": 13, "Escape": 27, " ": 32, "PageUp": 33, "PageDown": 34,
     "End": 35, "Home": 36, "ArrowLeft": 37, "ArrowUp": 38, "ArrowRight": 39, "ArrowDown": 40,
@@ -105,6 +106,7 @@ class Chrome:
         self.session_lock = asyncio.Lock()
         self.tab_order = []
         self.viewports = {}
+        self.window_capture = set()
         self.closing = None
 
     @classmethod
@@ -120,7 +122,9 @@ class Chrome:
                 "--no-first-run", "--no-default-browser-check", "--disable-session-crashed-bubble",
                 "--disable-background-mode"]
         if headless:
-            args.extend(["--headless", "--window-size=1280,900", "--force-device-scale-factor=1"])
+            size = f"{VIEWPORT['width']},{VIEWPORT['height']}"
+            args.extend(["--headless", f"--window-size={size}", "--force-device-scale-factor=1",
+                         "--disable-backgrounding-occluded-windows", "--disable-renderer-backgrounding"])
         try:
             chrome = cls(ChromePipe([*args, "about:blank"]), headless)
         except OSError as exc:
@@ -245,8 +249,11 @@ class Chrome:
     async def disconnect(self):
         try:
             if self.browser is not None:
+                watchdog = getattr(self.browser, "_watchdog", None)
                 with suppress(Exception):
-                    await asyncio.wait_for(self.browser.stop(), 5)
+                    await self.browser.stop()
+                if watchdog is not None and watchdog.stdin:
+                    watchdog.stdin.close()
         finally:
             await asyncio.to_thread(self.process.close)
 
@@ -316,11 +323,22 @@ class Tab:
             await self.command("Page.navigateToHistoryEntry", {"entryId": history["entries"][index]["id"]})
 
     async def screenshot(self):
-        try:
-            result = await self.command("Page.captureScreenshot", {"format": "jpeg", "quality": 76}, timeout=2.4)
-            return base64.b64decode(result["data"])
-        except BrowserError:
-            return None
+        prefer_surface = self.target not in self.chrome.window_capture
+        for from_surface in (prefer_surface, not prefer_surface):
+            try:
+                result = await self.command("Page.captureScreenshot", {
+                    "format": "jpeg", "quality": 76, "fromSurface": from_surface,
+                }, timeout=4)
+                if from_surface:
+                    self.chrome.window_capture.discard(self.target)
+                else:
+                    self.chrome.window_capture.add(self.target)
+                return base64.b64decode(result["data"])
+            except DocumentChanged:
+                return None
+            except BrowserError as exc:
+                LOG.warning("Capture Chrome (surface=%s): %s", from_surface, exc)
+        return None
 
     async def pending_dialog(self, *, strict=False):
         try:
@@ -405,7 +423,8 @@ class Tab:
         return await self.command("Input.dispatchMouseEvent", {"type": kind, "x": x, "y": y, **params})
 
     async def click(self, x, y):
-        await self.mouse("mouseMoved", x, y)
+        # Each CDP mouse event carries absolute coordinates. Sending a separate
+        # hover here can stall on a quiet headless renderer before the click.
         await self.mouse("mousePressed", x, y, button="left", buttons=1, clickCount=1)
         await self.mouse("mouseReleased", x, y, button="left", buttons=0, clickCount=1)
 

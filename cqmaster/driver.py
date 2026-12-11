@@ -1,10 +1,13 @@
 import asyncio
 import base64
+import hashlib
 from contextlib import suppress
 from io import BytesIO
 import json
+import logging
 from pathlib import Path
 import re
+import time
 from urllib.parse import urlsplit
 from uuid import uuid4
 
@@ -12,6 +15,7 @@ from PIL import Image, ImageChops
 
 from .chrome import BrowserError, VIEWPORT
 from .model import InvalidAction
+from .memory import digest
 
 
 SNAPSHOT = Path(__file__).with_name("observe.js").read_text(encoding="utf-8")
@@ -57,10 +61,14 @@ def clean_text(text):
     return re.sub(r"\s+", " ", text).strip().casefold()
 
 
-def picture_changed(before, after, *, minimum=150):
+def picture_changed(before, after, *, minimum=150, point=None):
     if not before or not after:
         return False
     with Image.open(BytesIO(before)) as first, Image.open(BytesIO(after)) as second:
+        if point:
+            x, y = map(round, point)
+            box = (max(0, x - 40), max(0, y - 18), min(first.width, x + 40), min(first.height, y + 18))
+            first, second = first.crop(box), second.crop(box)
         size = (320, 200)
         change = ImageChops.difference(first.convert("RGB").resize(size), second.convert("RGB").resize(size))
         red, green, blue = change.split()
@@ -90,8 +98,7 @@ class Observation:
                 visible = owner and await parent.call(owner, """function () {
                     if (!this.isConnected || this.closest('[hidden],[inert],[aria-hidden=true]')) return false;
                     const box = this.getBoundingClientRect();
-                    return box.width > 0 && box.height > 0 && box.right > 0 && box.left < innerWidth &&
-                        box.bottom > 0 && box.top < innerHeight && getComputedStyle(this).visibility === 'visible';
+                    return box.width > 0 && box.height > 0 && getComputedStyle(this).visibility === 'visible';
                 }""")
                 if not visible:
                     continue
@@ -105,7 +112,10 @@ class Observation:
         return f"location.href === {json.dumps(frame.url)} ? ({expression}) : null"
 
     async def read(self):
+        started = time.monotonic()
         self.frames = await self.tab.frames()
+        logging.getLogger(__name__).info("[%s] frame discovery %.0f ms (%d frames)", self.mission.id,
+                                         (time.monotonic() - started) * 1000, len(self.frames))
         if not self.frames or next(iter(self.frames.values())).url != self.tab.url:
             raise PageChanged("The page is still loading.")
         areas = []
@@ -142,6 +152,32 @@ class Observation:
         if not areas:
             raise InvalidAction("The page is still loading.")
         return areas
+
+    def question_key(self, illustrations=()):
+        for frame, (_, _, data) in reversed(self.readings.items()):
+            choices = sorted((c["kind"], c["label"], tuple(o["label"] for o in c.get("options", [])))
+                             for c in data["controls"] if c.get("matchSide") or c["kind"] in ANSWER_CONTROLS)
+            if not (choices or data["questionId"] or data["controls"] or data["headings"] or data["text"].strip()):
+                continue
+            prompt = [re.sub(r"\b\d{1,2}:\d{2}(?::\d{2})?\b", "<time>", clean_text(line))
+                      for line in data["prompt"] if not WRONG_ANSWER.match(line)]
+            identity = data["questionId"] or [prompt or data["text"].splitlines()[:1], choices,
+                                               data["images"], [hashlib.sha256(img).hexdigest() for img in illustrations]]
+            return digest([self.mission.url, readable_url(frame.url), identity])
+        return None
+
+    def action_choices(self, action):
+        def label(number):
+            target = self.targets.get(number) if type(number) is int else None
+            return target[-1]["label"] if target else None
+
+        if action["action"] in {"match", "pair", "drag"}:
+            return [[label(pair.get("source")), label(pair.get("destination"))]
+                    for pair in action.get("pairs", [action])]
+        target = self.targets.get(action.get("target"))
+        if target and action["action"] == "choose":
+            return [target[-1]["label"], action.get("option")]
+        return [label(action.get("target"))] if target else []
 
     async def close(self):
         for session in {frame.session for frame in self.frames.values()}:
@@ -196,6 +232,23 @@ class Observation:
                 for line in (*data["headings"], *data["feedback"], *data["text"].splitlines())
                 if WRONG_ANSWER.match(line.strip())}
 
+    def submission_feedback(self):
+        signals = self.incorrect_feedback()
+        verdict = re.compile(r"^(?:(?:réponse|answer)\s+(?:correcte?|accepted)|correct(?: answer)?|"
+                             r"score(?: final)?\s*[:\d]|résultat\b|result\b|quiz (?:completed|réussi))", re.I)
+        for _, _, data in self.readings.values():
+            lines = (*data["headings"], *data["feedback"], *data["text"].splitlines())
+            signals.update(clean_text(line)[:180] for line in lines if verdict.match(line.strip()))
+        return signals
+
+    def selected_choices(self):
+        selected = []
+        for *_, control in self.targets.values():
+            if control.get("state") in (True, "true") and control["kind"] in ANSWER_CONTROLS:
+                selected.append(control["label"])
+            selected.extend(option["label"] for option in control.get("options", []) if option["selected"])
+        return selected
+
     @staticmethod
     def page_content(data):
         question = re.sub(r"\b\d{1,2}:\d{2}(?::\d{2})?\b", "<time>", clean_text(data["text"]))
@@ -218,11 +271,22 @@ class Observation:
                 return True
         return False
 
-    async def verify_effect(self, before, message, *, matching=False):
+    async def verify_effect(self, before, message, *, pair=None, point=None):
         for delay in (0.10, 0.18, 0.32):
             await asyncio.sleep(delay)
-            if (await self.changed(effect=not matching) or
-                    picture_changed(before, await self.tab.screenshot(), minimum=16 if matching else 150)):
+            if pair:
+                # Highlighting the destination and an explicit assignment in the page
+                # are both used by matching widgets. Ignore unrelated repainting.
+                frame, root, _, _ = pair[1]
+                labels = [target[-1]["label"] for target in pair]
+                verified = await frame.call(root, """function (left, right) {
+                    return Array.from(document.querySelectorAll('p,output,[role=status],li')).some(el =>
+                        el.innerText?.split(/\\n| · /).some(line =>
+                            line.includes(left) && line.includes(right)) && el.getBoundingClientRect().height > 0);
+                }""", *labels)
+                if verified or picture_changed(before, await self.tab.screenshot(), point=point):
+                    return
+            elif await self.changed(effect=True) or picture_changed(before, await self.tab.screenshot()):
                 return
         raise NoVisibleEffect(message)
 
@@ -273,14 +337,17 @@ class Observation:
         return bool(self.submits_answer(action) or action.get("answer") or
                     (target and (target[-1]["kind"] in ANSWER_CONTROLS or target[-1].get("matchSide"))))
 
-    async def act(self, action, can_continue=None):
+    async def act(self, action, can_continue=None, before_click=None):
         kind = action["action"]
         if kind == "wait":
             await asyncio.sleep(0.8)
         elif kind == "back":
             await self.tab.back()
         elif kind == "point":
-            await self.tab.click(*await self.position(action))
+            point = await self.position(action)
+            if before_click:
+                before_click()
+            await self.tab.click(*point)
         elif kind == "drag":
             await self.drag(action.get("source"), action.get("destination"))
         elif kind == "pair":
@@ -295,6 +362,8 @@ class Observation:
                 await self.choose(target, action.get("option"))
                 return
             point = await self.control_point(target, scroll=True)
+            if before_click:
+                before_click()
             await self.tab.click(*point)
             await self.verify_selection(target)
 
@@ -347,7 +416,7 @@ class Observation:
                 await self.tab.click(*point)
                 await self.tab.mouse("mouseMoved", 0, 0)
                 await current.verify_effect(image, "The two clicks produced no visible pairing. Inspect the selected category and try another method.",
-                                            matching=True)
+                                            pair=(start, end), point=point)
                 await current.close()
                 current = self
         finally:
@@ -453,6 +522,17 @@ class Observation:
         }""", index, option, options[option])
         if not changed:
             raise InvalidAction("The list options changed. Read the quiz again.")
+        fresh = Observation(self.tab, self.mission)
+        try:
+            await fresh.read()
+            if self.question_key() == fresh.question_key():
+                matches = [item[-1] for item in fresh.targets.values() if item[0].id == frame.id and
+                           all(item[-1].get(k) == control.get(k) for k in ("kind", "group", "label"))]
+                if len(matches) != 1 or not any(opt["selected"] and opt["label"] == options[option]
+                                                 for opt in matches[0].get("options", [])):
+                    raise InvalidAction("The current list did not retain the selected option.")
+        finally:
+            await fresh.close()
 
     async def verify_selection(self, target):
         frame, root, index, control = target
@@ -470,8 +550,22 @@ class Observation:
                     return el.matches('input[type=checkbox],input[type=radio]') ? el.checked :
                         el.getAttribute('aria-checked');
                 }""", index)
-                if updated != state:
+                expected = state not in (True, "true")
+                if updated is not None and (updated in (True, "true")) == expected:
                     return
+                if updated is None:
+                    fresh = Observation(self.tab, self.mission)
+                    try:
+                        await fresh.read()
+                        if fresh.question_key() != self.question_key():
+                            raise PageChanged("The question changed while checking the selection.")
+                        matches = [item[-1] for item in fresh.targets.values() if item[0].id == frame.id
+                                   and all(item[-1].get(k) == control.get(k) for k in ("kind", "group", "label"))]
+                        if len(matches) == 1 and matches[0].get("state") is not None and (
+                                matches[0]["state"] in (True, "true")) == expected:
+                            return
+                    finally:
+                        await fresh.close()
         if (await self.tab.frames()).get(frame.id) == frame:
             raise InvalidAction("The choice did not change after clicking. The site may have rejected the click.")
 
@@ -498,6 +592,16 @@ class Observation:
 
     async def control_point(self, target, *, scroll=False):
         frame, root, index, _ = target
+        if scroll:
+            ancestors = []
+            child = frame
+            while child.parent:
+                parent = self.frames[child.parent]
+                ancestors.append((parent, child))
+                child = parent
+            for parent, child in reversed(ancestors):
+                if not await parent.frame_owner(child, self.group, scroll=True):
+                    raise PageChanged("The embedded quiz moved before the click.")
         point = await frame.call(root, """function (index, scroll) {
             const {control, active} = this.elements[index];
             if (!control.isConnected || control.matches(':disabled,[aria-disabled=true]') ||
@@ -521,7 +625,7 @@ class Observation:
         current = frame
         while current.parent:
             parent = self.frames[current.parent]
-            owner = await parent.frame_owner(current, self.group, scroll=scroll)
+            owner = await parent.frame_owner(current, self.group)
             if not owner:
                 raise PageChanged("The question panel changed. Reading the quiz again.")
             left, top = await parent.call(owner, """function () {

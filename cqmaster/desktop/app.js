@@ -404,6 +404,7 @@ document.addEventListener("click", (event) => {
   if (candidate.dataset.session) select(candidate.dataset.session);
   switch (candidate.dataset.do) {
     case "settings": showSettings(); break;
+    case "open-logs": window.pywebview.api.open_diagnostic_logs(); break;
     case "activity": showActivity(); break;
     case "cancel-settings":
       settingsDraft = false;

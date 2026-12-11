@@ -1,5 +1,9 @@
 @echo off
 setlocal
+if /i "%~1"=="chrome" set "CQMASTER_BROWSER=chrome"
+if /i "%~1"=="firefox" set "CQMASTER_BROWSER=firefox"
+if /i "%~1"=="large" set "CQMASTER_LARGE_VIEWPORT=1"
+if /i "%~2"=="large" set "CQMASTER_LARGE_VIEWPORT=1"
 cd /d "%~dp0"
 if exist "%~dp0dist\CQMaster.exe" (
     start "" "%~dp0dist\CQMaster.exe"

@@ -6,3 +6,4 @@ dist/
 *.spec
 .smoke/
 cqmaster/uBOLite.chromium.zip
+cqmaster/uBlockOrigin.xpi
