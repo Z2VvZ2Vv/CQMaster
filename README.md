@@ -42,6 +42,8 @@ Add extra course addresses in the session’s **Advanced options** if a course s
 
 CQMaster sends one AI request at a time by default. Change **Simultaneous AI requests** in **Settings** if your server handles more concurrent work. Chrome sessions can run in parallel while they share those request slots.
 
+In **Settings → Reasoning**, choose **Auto** for adaptive reasoning or apply **Low** or **High (xhigh)** to every AI request in a new session.
+
 Configuration, browser profiles, question history and the rotating `CQMaster.log` file are stored in `%LOCALAPPDATA%\CQMaster`. Screenshots and raw AI conversations are kept in memory. Server and model settings apply to new sessions, and changes to the queue limit apply to the current queue.
 
 ## Browser diagnostics

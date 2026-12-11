@@ -5,7 +5,7 @@
             if (node.shadowRoot) roots.push(node.shadowRoot);
         }
     }
-    const all = selector => roots.flatMap(root => Array.from(root.querySelectorAll(selector)));
+    const all = (selector, scopes = roots) => scopes.flatMap(root => Array.from(root.querySelectorAll(selector)));
     const inside = (container, el) => {
         for (let node = el; node; node = node.parentElement || node.getRootNode().host) {
             if (node === container) return true;
@@ -40,14 +40,29 @@
         '[role=menuitem],[role=menuitemradio],[role=menuitemcheckbox],[role=treeitem],' +
         '[draggable=true],[aria-grabbed],[aria-dropeffect],[role=listitem],[role=listbox],[data-drop-target],' +
         '[onclick],[tabindex]:not([tabindex="-1"])';
-    const body = [document.body?.innerText || "", ...roots.slice(1).flatMap(root =>
+    const answerSelector = 'input[type=radio],input[type=checkbox],select,[role=radio],[role=checkbox],[role=option]';
+    const questionNumber = /^(?:question|pregunta|frage)\s+(\d+)(?:\s*(?:\/|sur|of)\s*\d+)?$/i;
+    const heading = all('h1,h2,h3,h4,h5,h6,[role=heading]').find(el =>
+        questionNumber.test(compact(el.textContent, 60)) && hit(el, el.getBoundingClientRect()));
+    let questionScope = null;
+    if (heading) {
+        for (let el = heading.parentElement; el && el !== document.body; el = el.parentElement) {
+            if (el.querySelector(answerSelector)) {
+                questionScope = el;
+                break;
+            }
+        }
+    }
+    const scopes = questionScope ? [questionScope, ...roots.slice(1).filter(root => inside(questionScope, root.host))] : roots;
+    const read = selector => all(selector, scopes);
+    const body = questionScope ? questionScope.innerText : [document.body?.innerText || "", ...roots.slice(1).flatMap(root =>
         Array.from(root.children).filter(el => visible(el)).map(el => el.innerText || ""))].join("\n");
     const categoryCaption = /^(?:cat[ée]gor(?:ies|y))\s*[:：]?$/i;
     const possibilityCaption = /^(?:possibilit(?:[ée]s|ies|y)|options|choices|choix)\s*[:：]?$/i;
     const center = (box) => (box.left + box.right) / 2;
     let columns = null;
     if (/cat[ée]gor(?:ies|y)/i.test(body)) {
-        const captions = all('h1,h2,h3,h4,h5,h6,legend,th,[role=heading],span,div,strong,p')
+        const captions = read('h1,h2,h3,h4,h5,h6,legend,th,[role=heading],span,div,strong,p')
             .filter(el => (el.textContent || "").length < 65 && visible(el));
         const category = captions.find(el => categoryCaption.test(compact(el.textContent, 60)));
         const possibility = captions.find(el => possibilityCaption.test(compact(el.textContent, 60)));
@@ -77,14 +92,15 @@
         }
         return compact(copy.textContent, 230) || label;
     };
+    const submitLabel = /^(?:valider|soumettre|envoyer|confirmer|submit|confirm|check|vérifier|terminer|finish|send)(?:\s|$|[.!?])/i;
     const elementsToRead = new Set(all(selector));
     if (columns) {
         const rows = new Set();
-        for (const el of all('div,li,span,td,p')) {
+        for (const el of read('div,li,span,td,p')) {
             const box = el.getBoundingClientRect();
+            if (!matchSide(box) || el.closest(selector) || el.querySelector(selector) || !visible(el)) continue;
             const label = choiceLabel(el);
-            if (el.closest(selector) || el.querySelector(selector) || !matchSide(box) || !visible(el) ||
-                !label || /^[A-Z]$/.test(label) || categoryCaption.test(label) || possibilityCaption.test(label)) continue;
+            if (!label || /^[A-Z]$/.test(label) || categoryCaption.test(label) || possibilityCaption.test(label)) continue;
             const style = getComputedStyle(el);
             if (style.cursor === "pointer" || el.matches("li,td") ||
                 (box.width >= columns.gap * 0.35 && box.height >= 22 &&
@@ -94,8 +110,11 @@
         for (const [row, label] of labelsByRow) {
             const children = [...row.querySelectorAll('div,li,span,td,p')].filter(el => labelsByRow.has(el));
             if (children.some(el => labelsByRow.get(el) !== label)) continue;
-            if (Array.from(labelsByRow).some(([parent, parentLabel]) =>
-                parent !== row && parentLabel === label && parent.contains(row))) continue;
+            let duplicate = false;
+            for (let parent = row.parentElement; parent && !duplicate; parent = parent.parentElement) {
+                duplicate = labelsByRow.get(parent) === label;
+            }
+            if (duplicate) continue;
             elementsToRead.add(row);
         }
     }
@@ -104,7 +123,10 @@
     const candidates = [];
     for (const el of elementsToRead) {
         if (el.matches('input:not([type=button],[type=submit],[type=radio],[type=checkbox],[type=image]),' +
-            ':disabled,[aria-disabled=true],[inert]') || el.closest('[inert],[aria-hidden=true]')) continue;
+            '[inert]') || el.closest('[inert],[aria-hidden=true],[hidden]')) continue;
+        const questionChoice = el.matches(answerSelector);
+        if (questionScope && questionChoice && !inside(questionScope, el) &&
+            !el.matches('input[type=checkbox],[role=checkbox]')) continue;
         const active = visible(el) ? el : Array.from(el.labels || []).find(visible);
         if (!active) continue;
         const drag = el.draggable && el.getAttribute("draggable") === "true" || el.hasAttribute("aria-grabbed");
@@ -121,17 +143,22 @@
             /^(valider|soumettre|submit|confirmer)\b/i.test(label)
             ? null : matchSide(box);
         const submit = el.matches('button[type=submit],input[type=submit],input[type=image]') ||
+            (["button", "a", "link"].includes(kind) && submitLabel.test(label)) ||
             (el.tagName === "BUTTON" && el.type === "submit" && el.form);
+        const disabled = el.matches(':disabled,[aria-disabled=true]');
+        if (disabled && !submit) continue;
+        if (questionScope && questionChoice && !inside(questionScope, el) && !onScreen) continue;
         const quizControl = drag || drop || ["select", "radio", "checkbox", "option", "combobox", "switch"].includes(kind);
-        const priority = (onScreen ? 2 : 0) + (side ? 8 : quizControl ? 4 : Number(Boolean(submit)));
+        const priority = (onScreen ? 8 : 0) + (submit ? 12 : side ? 6 : quizControl ? 4 : 0);
         candidates.push({el, active, onScreen, label: side ? choiceLabel(el) || label : label, kind, drag, drop, side,
-            submit, priority});
+            submit, disabled, priority});
     }
     candidates.sort((a, b) => b.priority - a.priority);
-    for (const {el, active, onScreen, label, kind, drag, drop, side, submit} of candidates.slice(0, 85)) {
+    for (const {el, active, onScreen, label, kind, drag, drop, side, submit, disabled} of candidates.slice(0, 85)) {
         const item = {label, kind, visible: onScreen};
         if (side) item.matchSide = side;
         if (submit) item.submit = true;
+        if (disabled) item.disabled = true;
         if (drag) item.draggable = true;
         if (drop) item.dropTarget = true;
         const state = el.getAttribute("aria-checked") ?? el.getAttribute("aria-selected")
@@ -140,7 +167,8 @@
         if (el.matches('input[type=radio],input[type=checkbox]')) item.state = el.checked;
         const group = el.closest('fieldset,[role=radiogroup],[role=group]');
         if (group && ["select", "radio", "checkbox"].includes(kind)) {
-            item.group = compact(name(group.querySelector(':scope > legend') || group), 150);
+            item.group = compact(group.getAttribute("aria-label") || group.querySelector(':scope > legend')?.textContent ||
+                group.getAttribute("aria-labelledby") || "", 150);
         }
         if (el.tagName === "SELECT") {
             item.options = Array.from(el.options).slice(0, 50).map((option, index) => ({
@@ -156,15 +184,16 @@
         'textarea[readonly],textarea:disabled,input[type=text][readonly],input[type=text]:disabled'
     ).filter(el => visible(el) && !el.closest('[aria-hidden=true],[inert]'))
         .map(el => compact(el.value, 700)).filter(Boolean);
-    const images = all('img').filter(el => visible(el) && el.width >= 160 && el.height >= 100)
+    const images = read('img').filter(el => visible(el) && el.width >= 160 && el.height >= 100)
         .map(el => el.currentSrc || el.src).slice(0, 12);
     const text = [body.trim().slice(0, 6500), ...displayedValues].join("\n").slice(0, 8500);
-    if (comparisonOnly) return {data: {auth, controls, images, text}};
+    const activeQuestion = heading ? compact(heading.textContent, 60) : null;
+    if (comparisonOnly) return {data: {auth, controls, images, text, activeQuestion}};
 
     const root = document.scrollingElement;
     const scrollElements = [];
     const scrollRegions = [];
-    for (const el of new Set([root, ...all('*')])) {
+    for (const el of new Set([root, ...read('main,section,article,div,[role=region],[style]')])) {
         if (!el || el.scrollHeight <= el.clientHeight + 8 || !visible(el) ||
             (el !== root && !/auto|scroll|overlay/.test(getComputedStyle(el).overflowY))) continue;
         const box = el.getBoundingClientRect();
@@ -180,17 +209,17 @@
             label: name(el), value: el.getAttribute("aria-valuetext") || el.getAttribute("aria-valuenow") ||
                 el.getAttribute("value"), max: el.getAttribute("aria-valuemax") || el.getAttribute("max"),
         })).filter(item => item.label && item.value !== null);
-    const figures = all('img,canvas').filter(el => {
+    const figures = read('img,canvas').filter(el => {
         const box = el.getBoundingClientRect();
         return columns && visible(el) && box.width >= 150 && box.height >= 90 &&
             box.bottom <= columns.start + 10 && box.bottom >= columns.start - 1600;
     }).sort((a, b) => b.getBoundingClientRect().bottom - a.getBoundingClientRect().bottom).slice(0, 2);
-    const feedback = all('[role=alert],[role=status],[aria-live],[aria-label]')
+    const feedback = all('[role=alert],[role=status],[aria-live]')
         .filter(el => visible(el) && !el.closest('[aria-hidden=true],[inert]'))
         .map(el => name(el)).filter(Boolean).slice(0, 100);
-    const questionIds = [...new Set(all('[data-question-id],[data-item-id]').filter(visible)
+    const questionIds = [...new Set(read('[data-question-id],[data-item-id]').filter(visible)
         .map(el => el.dataset.questionId || el.dataset.itemId).filter(Boolean))];
-    const prompt = all('[data-question-text],.question-text,legend,h1,h2,h3,p,textarea[readonly]').filter(el =>
+    const prompt = read('[data-question-text],.question-text,legend,h1,h2,h3,p,textarea[readonly]').filter(el =>
         (!columns || el.getBoundingClientRect().top <= columns.start) &&
         visible(el) && !el.closest('nav,[role=navigation],[role=status],[role=alert],[aria-live]'))
         .map(el => compact(el.value || el.innerText, 1200)).filter(Boolean);
@@ -211,7 +240,7 @@
     }
     return {
         elements, scrollElements, figures,
-        data: {auth, controls, matching: Boolean(columns), progress, scrollRegions, feedback, prompt,
+        data: {auth, controls, matching: Boolean(columns), progress, scrollRegions, feedback, prompt, activeQuestion,
             questionId: questionIds.length === 1 ? questionIds[0] : null,
             headings: all('h1,h2,h3,h4,legend,[role=heading]').filter(visible)
                 .map(el => name(el)).slice(0, 60),

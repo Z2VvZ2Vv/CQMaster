@@ -76,7 +76,7 @@ def picture_changed(before, after, *, minimum=150, point=None):
 
 
 class Observation:
-    def __init__(self, tab, mission):
+    def __init__(self, tab, mission, pointer=None):
         self.tab = tab
         self.mission = mission
         self.frames = {}
@@ -84,6 +84,7 @@ class Observation:
         self.targets = {}
         self.regions = {}
         self.group = uuid4().hex
+        self.pointer = pointer
 
     async def allowed_frames(self, frames):
         found = {}
@@ -120,8 +121,14 @@ class Observation:
             raise PageChanged("The page is still loading.")
         areas = []
         for frame in await self.allowed_frames(self.frames):
+            started = time.monotonic()
             world = await frame.world()
-            root = await frame.evaluate(self.expression(frame, f"({SNAPSHOT})()"), world, group=self.group)
+            try:
+                root = await frame.evaluate(self.expression(frame, f"({SNAPSHOT})()"), world, group=self.group)
+            except BrowserError:
+                logging.getLogger(__name__).warning("[%s] frame %s (%s) snapshot failed after %.0f ms",
+                    self.mission.id, frame.id, urlsplit(frame.url).hostname, (time.monotonic() - started) * 1000)
+                raise
             if not root:
                 raise PageChanged("The displayed area changed. Reading the quiz again.")
             data = await frame.call(root, "function () { return this.data; }")
@@ -138,6 +145,8 @@ class Observation:
                 controls.append({"id": number, **{key: value for key, value in control.items() if key != "href"}})
             areas.append({"page": readable_url(frame.url), "title": data["title"], "scroll": data["scroll"],
                           "text": data["text"], "controls": controls})
+            if data.get("activeQuestion"):
+                areas[-1]["activeQuestion"] = data["activeQuestion"]
             regions = []
             for index, region in enumerate(data["scrollRegions"]):
                 number = len(self.regions) + 1
@@ -154,17 +163,21 @@ class Observation:
         return areas
 
     def question_key(self, illustrations=()):
-        for frame, (_, _, data) in reversed(self.readings.items()):
+        readings = sorted(reversed(self.readings.items()), key=lambda item: not item[1][2].get("activeQuestion"))
+        for frame, (_, _, data) in readings:
             choices = sorted((c["kind"], c["label"], tuple(o["label"] for o in c.get("options", [])))
                              for c in data["controls"] if c.get("matchSide") or c["kind"] in ANSWER_CONTROLS)
             if not (choices or data["questionId"] or data["controls"] or data["headings"] or data["text"].strip()):
                 continue
             prompt = [re.sub(r"\b\d{1,2}:\d{2}(?::\d{2})?\b", "<time>", clean_text(line))
                       for line in data["prompt"] if not WRONG_ANSWER.match(line)]
-            identity = data["questionId"] or [prompt or data["text"].splitlines()[:1], choices,
+            identity = data["questionId"] or [data.get("activeQuestion"), prompt or data["text"].splitlines()[:1], choices,
                                                data["images"], [hashlib.sha256(img).hexdigest() for img in illustrations]]
             return digest([self.mission.url, readable_url(frame.url), identity])
         return None
+
+    def active_question(self):
+        return next((data["activeQuestion"] for _, _, data in self.readings.values() if data.get("activeQuestion")), None)
 
     def action_choices(self, action):
         def label(number):
@@ -243,7 +256,10 @@ class Observation:
 
     def selected_choices(self):
         selected = []
-        for *_, control in self.targets.values():
+        active = {frame for frame, (_, _, data) in self.readings.items() if data.get("activeQuestion")}
+        for frame, _, _, control in self.targets.values():
+            if active and frame not in active:
+                continue
             if control.get("state") in (True, "true") and control["kind"] in ANSWER_CONTROLS:
                 selected.append(control["label"])
             selected.extend(option["label"] for option in control.get("options", []) if option["selected"])
@@ -256,7 +272,7 @@ class Observation:
                     control["kind"] in {"radio", "checkbox", "option", "select", "combobox"}]
         # Layout, scrolling, timer ticks and transient ARIA states in course navigation
         # do not change the question read by the model.
-        return data["auth"], question, data["images"], sorted(
+        return data["auth"], data.get("activeQuestion"), question, data["images"], sorted(
             (control["label"], control["kind"], control.get("matchSide", ""),
              tuple(option["label"] for option in control.get("options", []))) for control in controls)
 
@@ -315,16 +331,31 @@ class Observation:
         return bool(target and target[-1].get("matchSide"))
 
     def submits_answer(self, action):
-        if action["action"] not in {"click", "point"}:
-            return False
-        if action.get("submit") is True:
-            return True
         target = self.targets.get(action.get("target")) if type(action.get("target")) is int else None
-        if target is None:
+        if action["action"] != "click" or target is None:
             return False
         control = target[-1]
         return bool(control.get("submit") or
                     (control["kind"] in {"button", "a", "link"} and SUBMIT_LABEL.match(control["label"])))
+
+    def resolve_submission(self, action):
+        if action.get("submit") is not True:
+            return action
+        if self.submits_answer(action):
+            return action
+        if action["action"] == "point":
+            candidates = [number for number, (*_, control) in self.targets.items()
+                          if control["visible"] and not control.get("disabled")
+                          and self.submits_answer({"action": "click", "target": number})]
+            if len(candidates) == 1:
+                return {**{key: value for key, value in action.items() if key not in {"x", "y"}},
+                        "action": "click", "target": candidates[0]}
+        raise InvalidAction("Use the ID of an enabled Submit or Validate button. "
+                            "If it is disabled, verify the current question and its selected choices.")
+
+    def show_pointer(self, point, gesture):
+        if self.pointer:
+            self.pointer(*point, gesture)
 
     def is_answer_action(self, action):
         kind = action["action"]
@@ -347,6 +378,7 @@ class Observation:
             point = await self.position(action)
             if before_click:
                 before_click()
+            self.show_pointer(point, "click")
             await self.tab.click(*point)
         elif kind == "drag":
             await self.drag(action.get("source"), action.get("destination"))
@@ -364,6 +396,7 @@ class Observation:
             point = await self.control_point(target, scroll=True)
             if before_click:
                 before_click()
+            self.show_pointer(point, "click")
             await self.tab.click(*point)
             await self.verify_selection(target)
 
@@ -413,6 +446,7 @@ class Observation:
                 image = await self.tab.screenshot()
                 if can_continue and not can_continue():
                     return
+                self.show_pointer(point, "click")
                 await self.tab.click(*point)
                 await self.tab.mouse("mouseMoved", 0, 0)
                 await current.verify_effect(image, "The two clicks produced no visible pairing. Inspect the selected category and try another method.",
@@ -450,6 +484,7 @@ class Observation:
         point = await self.choice_point(choice)
         if can_continue and not can_continue():
             return False
+        self.show_pointer(point, "click")
         await self.tab.click(*point)
         await self.tab.mouse("mouseMoved", 0, 0)
         return True
@@ -578,6 +613,7 @@ class Observation:
 
     async def scroll(self, x, y, distance):
         await self.hit_frame(x, y)
+        self.show_pointer((x, y), "scroll")
         await self.tab.mouse("mouseWheel", x, y, deltaX=0, deltaY=distance)
 
     async def position(self, target):
@@ -675,6 +711,8 @@ class Observation:
         end_x, end_y = await self.position(destination)
         if abs(x - end_x) + abs(y - end_y) < 8:
             raise InvalidAction("The drag source and destination overlap.")
+        self.show_pointer((x, y), "drag")
         await self.tab.drag(x, y, end_x, end_y)
+        self.show_pointer((end_x, end_y), "drop")
         with suppress(BrowserError):
             await self.tab.mouse("mouseMoved", 0, 0)

@@ -107,6 +107,8 @@ class Chrome:
         self.tab_order = []
         self.viewports = {}
         self.window_capture = set()
+        self.worlds = {}
+        self.evaluate_with_function = False
         self.closing = None
 
     @classmethod
@@ -205,6 +207,7 @@ class Chrome:
                     await asyncio.wait_for(self.browser.reattach(), 12)
                     self.browser_session = (await self.command("Target.attachToBrowserTarget"))["sessionId"]
                     await self.command("Browser.setDownloadBehavior", {"behavior": "deny"})
+                    self.evaluate_with_function = True
                 except Exception as exc:
                     raise BrowserError("Browser Use could not reconnect to the open Chrome session.") from exc
             for session in set(self.sessions.values()):
@@ -213,6 +216,7 @@ class Chrome:
             self.retired_sessions.update(self.sessions.values())
             self.sessions.clear()
             self.viewports.clear()
+            self.worlds.clear()
 
     async def tabs(self):
         targets = (await self.command("Target.getTargets"))["targetInfos"]
@@ -473,14 +477,23 @@ class Frame:
         return await self.chrome.command(method, params, self.session)
 
     async def world(self):
-        result = await self.command("Page.createIsolatedWorld", {"frameId": self.id, "worldName": "CQMaster"})
-        return result["executionContextId"]
+        world = self.chrome.worlds.get(self.id)
+        if world is None or world[:2] != (self.loader, self.session):
+            result = await self.command("Page.createIsolatedWorld", {"frameId": self.id, "worldName": "CQMaster"})
+            world = self.chrome.worlds[self.id] = (self.loader, self.session, result["executionContextId"])
+        return world[2]
 
     async def evaluate(self, expression, world, *, group=None):
-        params = {"expression": expression, "contextId": world, "returnByValue": group is None}
+        params = {"returnByValue": group is None}
         if group is not None:
             params["objectGroup"] = group
-        result = await self.command("Runtime.evaluate", params)
+        if self.chrome.evaluate_with_function:
+            result = await self.command("Runtime.callFunctionOn", {
+                **params, "functionDeclaration": f"function () {{ return ({expression}); }}",
+                "executionContextId": world,
+            })
+        else:
+            result = await self.command("Runtime.evaluate", {**params, "expression": expression, "contextId": world})
         if result.get("exceptionDetails"):
             raise BrowserError("Chrome could not read the current document.")
         return result["result"].get("value" if group is None else "objectId")

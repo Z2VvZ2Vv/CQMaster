@@ -90,6 +90,10 @@
               </div>
               <div class="viewport" id="chrome-surface" tabindex="-1" aria-label="Interactive browser page" aria-describedby="browser-keys">
                 <img id="preview" draggable="false" alt="Latest screenshot of the browser session" hidden>
+                <span id="ai-cursor" aria-hidden="true" hidden>
+                  <span class="ai-cursor-pulse"></span>
+                  <span class="ai-cursor-arrow"></span>
+                </span>
                 <div class="preview-empty" id="preview-empty">
                   <span class="glyph" aria-hidden="true">&#xE8A7;</span>
                   <p id="preview-hint">Start the session to see the browser here.</p>
@@ -155,6 +159,14 @@
                 <label class="field"><span>Model ID</span><input id="model" name="model" list="models" spellcheck="false" autocomplete="off" required><datalist id="models"></datalist></label>
                 <button class="button secondary" type="button" id="detect">Discover models</button>
               </div>
+              <label class="field"><span>Reasoning</span>
+                <select id="reasoning" name="reasoning">
+                  <option value="auto">Auto</option>
+                  <option value="low">Low</option>
+                  <option value="xhigh">High (xhigh)</option>
+                </select>
+                <small>Auto adapts to the page. Low and High apply to every AI request in a new session.</small>
+              </label>
               <label class="field parallel-field"><span>Simultaneous AI requests</span><input id="parallel-requests" name="parallel_requests" type="number" min="1" max="8" required><small>Extra requests wait in the local queue.</small></label>
               <p class="form-status" id="settings-status" role="status" hidden></p>
             </div>

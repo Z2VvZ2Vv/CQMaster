@@ -196,6 +196,15 @@ class Fixture(BaseHTTPRequestHandler):
         elif path == "/no-submit-effect":
             self.reply("""<h1>Question 10 du test de confirmation</h1>
                 <input type=radio checked><button onclick="fetch('/count-submit')">Soumettre</button>""")
+        elif path == "/active-question":
+            previous = "".join(f'<label><input type="radio" name="old-{i}" checked>Ancien choix {i}</label>'
+                               for i in range(110))
+            self.reply(f"""<div style="position:absolute; left:-10000px; width:200px">{previous}</div>
+                <main><h1>Question 18</h1><p>Quel choix faut-il conserver ?</p>
+                <label><input type="radio" name="current" checked>Réponse attendue</label>
+                <label><input type="radio" name="current">Autre réponse</label></main>
+                <button type="button" onclick="document.body.innerText=document.querySelector('[name=current]').checked
+                    ? 'Réponse conservée' : 'Réponse changée'">Soumettre</button>""")
         elif path == "/count-submit":
             self.server.submit_count += 1
             self.reply("ok", kind="text/plain")
@@ -501,6 +510,13 @@ class Fixture(BaseHTTPRequestHandler):
 
 
 class SessionSettings(unittest.TestCase):
+    def test_reasoning_setting_round_trips_and_defaults_for_existing_config(self):
+        with TemporaryDirectory() as folder, patch.object(config, "DATA_DIR", Path(folder)):
+            (Path(folder) / "config.json").write_text('{"settings":{},"missions":[]}', encoding="utf-8")
+            self.assertEqual(config.load_config()[0].reasoning, "auto")
+            config.save_config(config.Settings(reasoning="xhigh"), [])
+            self.assertEqual(config.load_config()[0].reasoning, "xhigh")
+
     def test_netacad_default_and_updating_an_existing_sign_in_address(self):
         course = "https://www.netacad.com/courses/quiz"
         self.assertEqual(default_sign_in(course), "https://auth.netacad.com")
@@ -651,6 +667,18 @@ class DesktopFlow(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(requests[4][0]["answerReview"]["feedback"], ["réponse incorrecte."])
         self.assertNotIn("answerReview", requests[5][0])
 
+    async def test_manual_reasoning_levels_apply_to_every_request(self):
+        for effort in ("low", "xhigh"):
+            self.server.reasoning_requests.clear()
+            mission = config.Mission("Reasoning", self.address + "/raisonnement", mode="auto", max_steps=9)
+            settings = config.Settings(api=self.address, model="qwen-test", reasoning=effort)
+            states = []
+            session = Session(mission, lambda _, kind, value: states.append(value) if kind == "state" else None)
+            await asyncio.wait_for(session.run(settings, False), 45)
+            self.assertEqual(states[-1], "done")
+            self.assertGreater(len(self.server.reasoning_requests), 1)
+            self.assertEqual({opts["reasoning_effort"] for _, opts in self.server.reasoning_requests}, {effort})
+
     async def test_deep_review_can_correct_a_selected_answer_before_submission(self):
         events = []
         self.server.correct_on_review = True
@@ -734,6 +762,30 @@ class DesktopFlow(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(reload_log, events)
         # A second incident cannot reload the browser again during the same run.
         self.assertFalse(await session.recover_chrome(None, CHROME_RECOVERY_LIMIT, None, unreadable=True))
+
+    async def test_chrome_uses_an_alternate_dom_command_when_evaluate_stays_stuck(self):
+        events = []
+        requests = []
+        harness = Chrome.harness
+
+        async def unstable(chrome, request, **kwargs):
+            method = request.get("method")
+            params = request.get("params", {})
+            source = params.get("expression") or params.get("functionDeclaration", "")
+            if "const elementsToRead" in source:
+                requests.append(method)
+                if method == "Runtime.evaluate":
+                    raise TimeoutError("Injected persistent Runtime.evaluate timeout")
+            return await harness(chrome, request, **kwargs)
+
+        mission = config.Mission("Evaluation fallback", self.address + "/cases", mode="auto", max_steps=8)
+        with patch.dict(os.environ, {"CQMASTER_BROWSER": "chrome"}), patch.object(Chrome, "harness", unstable):
+            session = Session(mission, lambda _, kind, value: events.append((kind, value)) if kind != "preview" else None)
+            await asyncio.wait_for(session.run(self.settings, False), 75)
+        self.assertIn("Runtime.evaluate", requests)
+        self.assertIn("Runtime.callFunctionOn", requests)
+        self.assertEqual(events[-1], ("state", "done"), events)
+        self.assertNotIn(("state", "login"), events)
 
     async def test_recovery_keeps_unsent_selections_in_the_quiz(self):
         mission = config.Mission("Sélections", self.address + "/cases", mode="goal")
@@ -924,6 +976,34 @@ class DesktopFlow(unittest.IsolatedAsyncioTestCase):
             finally:
                 task.cancel()
                 await task
+
+    async def test_submitting_by_point_uses_current_quiz_control(self):
+        mission = config.Mission("Active question", self.address + "/active-question")
+        session = Session(mission, lambda *_: None)
+        context = await session.open_browser()
+        try:
+            page = await context.initial_tab()
+            await page.goto(mission.url)
+            page, _ = await session.active_page(context)
+            pointer = []
+            observation = Observation(page, mission, lambda *event: pointer.append(event))
+            try:
+                areas = await observation.read()
+                self.assertEqual(areas[0]["activeQuestion"], "Question 18")
+                self.assertEqual(observation.selected_choices(), ["Réponse attendue"])
+                self.assertNotIn("Ancien choix", json.dumps(areas, ensure_ascii=False))
+                action = observation.resolve_submission({"action": "point", "x": 20, "y": 120, "submit": True})
+                self.assertEqual(observation.action_choices(action), ["Soumettre"])
+                await observation.act(action)
+                self.assertEqual(len(pointer), 1)
+                self.assertEqual(pointer[0][2], "click")
+                frame = next(iter(observation.frames.values()))
+                self.assertEqual(await frame.evaluate("document.body.innerText", await frame.world()),
+                                 "Réponse conservée")
+            finally:
+                await observation.close()
+        finally:
+            await context.close()
 
     async def test_checkbox_accepts_trusted_click_on_label_and_reads_final_score(self):
         events = []

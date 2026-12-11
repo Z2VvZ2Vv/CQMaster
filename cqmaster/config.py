@@ -9,6 +9,7 @@ from uuid import uuid4
 DEFAULT_API = "http://pop-os-comfyui.tail917fd3.ts.net:8080"
 DEFAULT_MODEL = "/etc/ajean/models/Swift-1.5-Qwen3.8-27B-Q8_0.gguf"
 MAX_ANSWER_DELAY = 300
+REASONING_MODES = ("auto", "low", "xhigh")
 GOALS = {"goal": "Complete every module in the open course.",
          "auto": "Finish the open quiz and verify its result."}
 LEGACY_GOALS = {
@@ -49,6 +50,7 @@ class Settings:
     model: str = DEFAULT_MODEL
     api_key: str = field(default="", repr=False)
     parallel_requests: int = 1
+    reasoning: str = "auto"
 
     @property
     def base(self):
@@ -86,8 +88,10 @@ def load_config():
         data = json.loads((DATA_DIR / "config.json").read_text(encoding="utf-8"))
         stored = data.get("settings", {})
         limit = stored.get("parallel_requests", 1)
+        reasoning = stored.get("reasoning", "auto")
         settings = Settings(api=stored.get("api", DEFAULT_API), model=stored.get("model", DEFAULT_MODEL),
-                            parallel_requests=limit if type(limit) is int and 1 <= limit <= 8 else 1)
+                            parallel_requests=limit if type(limit) is int and 1 <= limit <= 8 else 1,
+                            reasoning=reasoning if reasoning in REASONING_MODES else "auto")
         missions = [Mission(**entry) for entry in data.get("missions", [])]
         for mission in missions:
             mission.goal = LEGACY_GOALS.get(mission.goal, mission.goal)

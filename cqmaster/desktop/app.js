@@ -55,10 +55,85 @@ function status(id, value, tone = "") {
   if (id !== "notice") element.className = "form-status " + tone;
 }
 
+let aiCursorId = null;
+let aiCursorRun = 0;
+let aiCursorAnimating = false;
+let aiCursorQueue = [];
+let aiCursorPoint = null;
+const reduceCursorMotion = matchMedia("(prefers-reduced-motion: reduce)");
+
+function hideAiCursor() {
+  aiCursorRun += 1;
+  aiCursorAnimating = false;
+  aiCursorQueue = [];
+  aiCursorPoint = null;
+  const cursor = $("ai-cursor");
+  cursor.getAnimations().forEach((animation) => animation.cancel());
+  cursor.hidden = true;
+}
+
+function cursorPosition(point) {
+  const image = $("preview");
+  const width = image.clientWidth;
+  const height = image.clientHeight;
+  const ratio = image.naturalWidth / image.naturalHeight || 8 / 5;
+  const contentWidth = Math.min(width, height * ratio);
+  const contentHeight = contentWidth / ratio;
+  const x = (width - contentWidth) / 2 + contentWidth * point.x;
+  const y = (height - contentHeight) / 2 + contentHeight * point.y;
+  return `translate3d(${x}px, ${y}px, 0)`;
+}
+
+async function animateAiCursor() {
+  if (aiCursorAnimating || !aiCursorQueue.length) return;
+  aiCursorAnimating = true;
+  const run = aiCursorRun;
+  const cursor = $("ai-cursor");
+  const pulse = cursor.querySelector(".ai-cursor-pulse");
+  cursor.hidden = false;
+  while (run === aiCursorRun && aiCursorQueue.length) {
+    const point = aiCursorQueue.shift();
+    const from = cursorPosition(aiCursorPoint || point);
+    const to = cursorPosition(point);
+    cursor.style.transform = to;
+    if (!reduceCursorMotion.matches && from !== to) {
+      await cursor.animate([{transform: from}, {transform: to}], {
+        duration: point.gesture === "drop" ? 280 : 210, easing: "cubic-bezier(.22,.75,.22,1)"
+      }).finished.catch(() => {});
+    }
+    if (run !== aiCursorRun) return;
+    aiCursorPoint = point;
+    pulse.getAnimations().forEach((animation) => animation.cancel());
+    if (point.gesture === "click" || point.gesture === "drop") {
+      pulse.animate([{opacity: .95, transform: "scale(.4)"}, {opacity: 0, transform: "scale(1.35)"}],
+        {duration: reduceCursorMotion.matches ? 100 : 350, easing: "ease-out"});
+    }
+  }
+  aiCursorAnimating = false;
+}
+
+function renderAiCursor(mission, detail) {
+  if (mission.state !== "running" || $("preview").hidden) {
+    if (!$("ai-cursor").hidden) hideAiCursor();
+    return;
+  }
+  const trail = detail.pointerTrail || [];
+  const points = aiCursorId === null ? trail.slice(-1) : trail.filter((point) => point.id > aiCursorId);
+  if (points.length) {
+    aiCursorId = points.at(-1).id;
+    aiCursorQueue.push(...points);
+    void animateAiCursor();
+  } else if (aiCursorPoint && !aiCursorAnimating) {
+    $("ai-cursor").style.transform = cursorPosition(aiCursorPoint);
+  }
+}
+
 function clearPreview() {
   imageId = -1;
   browser = null;
   pointer = null;
+  aiCursorId = null;
+  hideAiCursor();
   $("preview").removeAttribute("src");
   $("preview").hidden = true;
   $("preview-empty").hidden = false;
@@ -86,6 +161,7 @@ function showSettings() {
     settingsDraft = true;
     $("api").value = settings.api || "";
     $("model").value = settings.model || "";
+    $("reasoning").value = settings.reasoning || "auto";
     $("parallel-requests").value = settings.parallelRequests || 1;
     $("api-key").value = "";
     hadKey = Boolean(settings.hasKey);
@@ -320,6 +396,7 @@ function renderSession(mission, detail, ai) {
     $("preview-empty").hidden = Boolean(detail.image);
   }
   renderChrome(mission, detail);
+  renderAiCursor(mission, detail);
   text("preview-hint", activeStates.has(mission.state) ? `Waiting for ${browserName}…` : `Start or open ${browserName}.`);
   renderTurns(mission, detail.turns);
   renderLog("journal", mission.id, detail.logs, "Session events will appear here after you start.", (row) => row.area);

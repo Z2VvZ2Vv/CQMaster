@@ -20,7 +20,7 @@ from urllib.parse import urlsplit
 import webview
 from pywintypes import error as WindowsError
 
-from .config import DATA_DIR, GOALS, MAX_ANSWER_DELAY, Mission, Settings, load_config, origin, save_config, web_url
+from .config import DATA_DIR, GOALS, MAX_ANSWER_DELAY, REASONING_MODES, Mission, Settings, load_config, origin, save_config, web_url
 from .login import default_sign_in, protect
 from .model import ModelError
 from .runtime import Runtime, browser_name
@@ -69,6 +69,8 @@ class Desktop:
         self._phases = {}
         self._browser = {}
         self._countdown = {}
+        self._pointers = defaultdict(lambda: deque(maxlen=12))
+        self._pointer_id = 0
         self._intervention = {}
         self._ai_log = deque(maxlen=200)
         self._image_id = 0
@@ -80,6 +82,8 @@ class Desktop:
                 ACTIVITY.info("[%s] %s %s", session, kind, value)
             if kind == "state":
                 self._states[session] = value
+                if value != "running":
+                    self._pointers.pop(session, None)
             elif kind == "turn":
                 turns = self._turns[session]
                 if turns and turns[-1]["step"] == value["step"]:
@@ -109,6 +113,9 @@ class Desktop:
                 self._countdown[session] = value
             elif kind == "intervention":
                 self._intervention[session] = value
+            elif kind == "pointer":
+                self._pointer_id += 1
+                self._pointers[session].append({**value, "id": self._pointer_id})
             elif kind in {"preview", "browser"}:
                 if kind == "browser":
                     value, self._browser[session] = value
@@ -129,8 +136,9 @@ class Desktop:
                       "step": self._steps.get(selected),
                       "progress": self._progress.get(selected), "phase": self._phases.get(selected),
                       "imageId": version, "browser": self._browser.get(selected),
+                      "pointerTrail": list(self._pointers.get(selected, ())),
                       "submitIn": self._countdown.get(selected), "intervention": self._intervention.get(selected)}
-            values = {"api": self._settings.api, "model": self._settings.model,
+            values = {"api": self._settings.api, "model": self._settings.model, "reasoning": self._settings.reasoning,
                       "hasKey": bool(self._settings.api_key), "parallelRequests": self._settings.parallel_requests}
             queue = {**self._queue, "now": monotonic()}
             if activity:
@@ -233,7 +241,7 @@ class Desktop:
             if result:
                 return result
             for state in (self._states, self._logs, self._turns, self._steps, self._progress, self._images, self._phases,
-                          self._browser, self._countdown, self._intervention):
+                          self._browser, self._countdown, self._intervention, self._pointers):
                 state.pop(mission.id, None)
             self._ai_log = deque((row for row in self._ai_log if row["owner"] != mission.id),
                                  maxlen=self._ai_log.maxlen)
@@ -256,13 +264,17 @@ class Desktop:
             if not key and data.get("keepKey") and address == self._settings.api:
                 key = self._settings.api_key
             limit = data.get("parallel_requests", self._settings.parallel_requests)
+            reasoning = data.get("reasoning", self._settings.reasoning)
         try:
             limit = int(limit)
         except (ValueError, TypeError):
             limit = 0
         if not 1 <= limit <= 8:
             raise ValueError("Choose between 1 and 8 simultaneous AI requests.")
-        settings = Settings(api=address, model=data["model"].strip(), api_key=key, parallel_requests=limit)
+        if reasoning not in REASONING_MODES:
+            raise ValueError("Choose Auto, Low, or High (xhigh) for AI reasoning.")
+        settings = Settings(api=address, model=data["model"].strip(), api_key=key, parallel_requests=limit,
+                            reasoning=reasoning)
         _ = settings.base
         return settings
 

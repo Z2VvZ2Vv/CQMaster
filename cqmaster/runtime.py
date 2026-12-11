@@ -74,6 +74,10 @@ class Session:
             value = value.replace("Chrome", "Firefox")
         self.emit(self.mission.id, kind, value)
 
+    def show_pointer(self, x, y, gesture):
+        LOG.info("[%s] Pointer %s at %.0f, %.0f", self.mission.id, gesture, x, y)
+        self.event("pointer", {"x": x / VIEWPORT["width"], "y": y / VIEWPORT["height"], "gesture": gesture})
+
     async def open_browser(self):
         profile = config.DATA_DIR / "profils" / self.mission.id
         if self.browser_name == "Firefox":
@@ -302,7 +306,7 @@ class Session:
                     raise NeedUser(f"The quiz site returned HTTP {status}. Open Chrome to check the address.")
                 else:
                     self.event("state", "running")
-                self.event("ai", ("info", f"Model selected · {settings.model} · automatic reasoning"))
+                self.event("ai", ("info", f"Model selected · {settings.model} · reasoning {settings.reasoning}"))
                 async with LocalModel(settings, queue=self.ai_queue, owner=self.mission.id,
                                       log=lambda level, text: self.event("ai", (level, text)),
                                       turn=lambda value: self.event("turn", value)) as model:
@@ -440,6 +444,7 @@ class Session:
         clock = asyncio.get_running_loop().time
         step_limit = self.mission.max_steps
         goal_mode = self.mission.mode == "goal"
+        reasoning = model.settings.reasoning
         step = 1
         while goal_mode or step <= step_limit or pending_key:
             await self.gate.wait()
@@ -471,7 +476,7 @@ class Session:
                 reading = False
                 if await self.confirm_submission(page, submission_pending):
                     submission_pending = None
-                observation = Observation(page, self.mission)
+                observation = Observation(page, self.mission, self.show_pointer)
                 self.event("phase", "Reading the page")
                 reading = True
                 started = clock()
@@ -503,7 +508,8 @@ class Session:
                 if pending_key:
                     record = memory.records[pending_key][-1]
                     signals = sorted(feedback_now - set(record.get("baseline", [])))
-                    if signals or key != pending_key and (key or feedback_now):
+                    same_number = record.get("question") and record["question"] == observation.active_question()
+                    if signals or key != pending_key and (key or feedback_now) and not same_number:
                         memory.record(pending_key, {"status": "observed", "feedback": signals,
                                                     "nextQuestion": key != pending_key})
                         elapsed = (clock() - pending_since) * 1000
@@ -512,6 +518,8 @@ class Session:
                     elif clock() - pending_since < 6:
                         await asyncio.sleep(.25)
                         continue
+                    elif same_number:
+                        key = pending_key
                 records = memory.records.get(key, [])
                 if records and records[-1].get("status") == "pending":
                     signals = sorted(feedback_now - set(records[-1].get("baseline", [])))
@@ -541,17 +549,19 @@ class Session:
                     else:
                         feedback_pending = (revision, deadline, baseline & feedback)
                 recovering = failures >= FAST_RECOVERY_LIMIT or (not goal_mode and step == step_limit and failures > 0)
-                effort = "low" if observation.has_question() else "none"
-                if review:
-                    effort = review[0]
-                if recovering:
-                    effort = "xhigh"
-                self.event("phase", {"none": "Analyzing the page", "low": "Reasoning about the question",
-                                     "xhigh": "Reviewing with xhigh reasoning"}[effort])
+                effort = reasoning
+                if effort == "auto":
+                    effort = "low" if observation.has_question() else "none"
+                    if review:
+                        effort = review[0]
+                    if recovering:
+                        effort = "xhigh"
+                self.event("phase", {"none": "Analyzing the page", "low": "Analyzing with low reasoning",
+                                     "xhigh": "Analyzing with xhigh reasoning"}[effort])
                 if review:
                     self.event("log", f"{review[1]['reason']} · requesting {effort} reasoning.")
                 elif recovering:
-                    self.event("log", "Repeated actions made no progress · requesting xhigh reasoning.")
+                    self.event("log", f"Repeated actions made no progress · requesting {effort} reasoning.")
                 drag_rejected = screen in rejected_drags
                 context_data = {"mode": self.mission.mode, "goal": goal, "recentHistory": list(history), "areas": frames}
                 if records:
@@ -576,6 +586,7 @@ class Session:
                     continue
                 if (await self.active_page(context))[0] != page or await observation.changed():
                     raise PageChanged("The question changed during analysis. Reading it again.")
+                action = observation.resolve_submission(action)
                 kind = action["action"]
                 progress = action.get("progress")
                 note = action.get("note")
@@ -598,7 +609,7 @@ class Session:
                 question = (revision, screen)
                 if answer and effort == "xhigh":
                     deliberated.append(question)
-                elif answer:
+                elif answer and reasoning == "auto":
                     needs_review = action.get("needs_review") is True and screen not in reviewed
                     before_submit = submit and question not in deliberated and observation.has_selected_answer()
                     if before_submit or needs_review or effort == "none":
@@ -607,6 +618,8 @@ class Session:
                                   "The model flagged an uncertain answer." if needs_review else
                                   "A quiz answer needs a reasoning pass.")
                         proposal = self.action_fields(action)
+                        if controls := observation.action_choices(action):
+                            proposal["controls"] = controls
                         if isinstance(action.get("answer"), str):
                             proposal["answer"] = action["answer"][:250]
                         review_request = (revision, screen, level, {"reason": reason, "proposal": proposal})
@@ -656,7 +669,8 @@ class Session:
                         pending_key = key
                         pending_since = clock()
                         memory.record(key, {"status": "pending", "baseline": sorted(feedback_now),
-                                            "selected": observation.selected_choices()})
+                                            "selected": observation.selected_choices(),
+                                            "question": observation.active_question()})
                         submission_pending = (page.target, revision, clock() + 15)
 
                     started = clock()
@@ -729,7 +743,7 @@ class Session:
                 if not recovering:
                     raise
                 self.event("warning", str(exc))
-                intervention = "The xhigh request failed. You can take over this page in the Chrome panel."
+                intervention = "The AI request failed during recovery. You can take over this page in the Chrome panel."
             except BrowserError as exc:
                 if revision != self.revision:
                     continue

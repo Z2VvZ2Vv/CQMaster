@@ -30,8 +30,9 @@ Available actions
   If the panel has no region ID, omit it or provide screenshot coordinates x and y.
 - {"action":"point","x":400,"y":500} clicks a point without a control ID.
   Use coordinates from 0 to 999 from the upper-left corner of the screenshot.
-  Add "submit":true to any click or point that validates or submits an answer,
-  even if a custom button is labelled "Next". Leave it out while selecting answers.
+  Submit using the enabled control ID labelled Submit, Soumettre or Validate.
+  A point labelled as submission will only work when a unique visible submit control can be identified.
+  Controls marked "disabled" are unavailable until the quiz changes.
 - {"action":"pair","source":3,"destination":8} clicks one category and then its matching possibility.
   Use the IDs marked "category" and "possibility"; they can be scrolled into view.
 - {"action":"match","pairs":[{"source":3,"destination":8},{"source":4,"destination":7}]}
