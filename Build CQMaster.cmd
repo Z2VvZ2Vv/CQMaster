@@ -29,8 +29,8 @@ if /i not "%~1"=="--no-pause" pause
 exit /b 0
 
 :build
-".venv\Scripts\python.exe" -m PyInstaller --noconfirm --clean --windowed --onefile ^
-    --name CQMaster --icon "cqmaster/desktop/CQMaster.ico" ^
+".venv\Scripts\python.exe" -m PyInstaller --noconfirm --windowed --onefile ^
+    --name CQMaster --icon "%~dp0cqmaster\desktop\CQMaster.ico" ^
     --distpath dist --workpath "build/portable" --specpath build ^
     --add-data "%~dp0cqmaster\observe.js:cqmaster" --add-data "%~dp0cqmaster\desktop:cqmaster/desktop" ^
     --collect-data browser_use --copy-metadata browser-use %* "%~dp0main.py"
