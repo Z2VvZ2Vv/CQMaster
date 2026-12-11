@@ -23,7 +23,8 @@ if exist "cqmaster\uBOLite.chromium.zip" set CQMASTER_EXTENSION_DATA=--add-data 
     --name CQMaster --icon "%~dp0cqmaster\desktop\CQMaster.ico" ^
     --distpath dist --workpath "build/portable" --specpath build ^
     --add-data "%~dp0cqmaster\observe.js:cqmaster" --add-data "%~dp0cqmaster\desktop:cqmaster/desktop" ^
-    --collect-data browser_use --copy-metadata browser-use %CQMASTER_EXTENSION_DATA% "%~dp0main.py"
+    --collect-data browser_use --collect-data browser_harness --copy-metadata browser-use ^
+    --hidden-import browser_harness.daemon %CQMASTER_EXTENSION_DATA% "%~dp0main.py"
 if errorlevel 1 goto failed
 if not exist "dist\CQMaster.exe" goto failed
 echo.

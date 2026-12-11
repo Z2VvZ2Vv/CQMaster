@@ -1,4 +1,5 @@
 import asyncio
+import base64
 from contextlib import suppress
 from io import BytesIO
 import json
@@ -118,6 +119,33 @@ class Observation:
             with suppress(BrowserError):
                 await self.tab.chrome.command("Runtime.releaseObjectGroup", {"objectGroup": self.group}, session)
 
+    async def illustrations(self):
+        for frame, (_, root, data) in self.readings.items():
+            if not data["matching"]:
+                continue
+            with suppress(BrowserError):
+                pictures = await frame.call(root, """function () {
+                    return this.figures.flatMap(image => {
+                        const width = image.naturalWidth ?? image.width;
+                        const height = image.naturalHeight ?? image.height;
+                        if (!width || !height) return [];
+                        const scale = Math.min(1, 1200 / Math.max(width, height));
+                        const canvas = document.createElement('canvas');
+                        canvas.width = Math.max(1, Math.round(width * scale));
+                        canvas.height = Math.max(1, Math.round(height * scale));
+                        try {
+                            const context = canvas.getContext('2d');
+                            context.fillStyle = '#fff';
+                            context.fillRect(0, 0, canvas.width, canvas.height);
+                            context.drawImage(image, 0, 0, canvas.width, canvas.height);
+                            return [canvas.toDataURL('image/jpeg', 0.88).split(',')[1]];
+                        } catch { return []; }
+                    });
+                }""")
+                if pictures:
+                    return [base64.b64decode(image) for image in pictures]
+        return []
+
     def has_evidence(self, evidence):
         return isinstance(evidence, str) and 4 <= len(evidence.strip()) <= 240 and any(
             clean_text(evidence) in clean_text(data["text"]) for _, _, data in self.readings.values()
@@ -202,23 +230,12 @@ class Observation:
             await self.pairs([action], can_continue)
         elif kind == "match":
             await self.pairs(action.get("pairs"), can_continue, batch=True)
-        elif kind == "scroll" and "region" in action:
-            await self.scroll_region(action)
-        elif kind == "scroll" and "target" not in action:
-            if self.regions:
-                number = max(self.regions, key=lambda identifier: self.region_score(identifier, action))
-                await self.scroll_region({**action, "region": number})
-            else:
-                point = (VIEWPORT["width"] / 2, VIEWPORT["height"] / 2)
-                await self.scroll(*point, self.scroll_distance(action))
+        elif kind == "scroll":
+            await self.scroll_action(action)
         else:
             target = self.get_target(action.get("target"))
             if kind == "choose":
                 await self.choose(target, action.get("option"))
-                return
-            if kind == "scroll":
-                point = await self.control_point(target, scroll=True)
-                await self.scroll(*point, self.scroll_distance(action))
                 return
             point = await self.control_point(target, scroll=True)
             await self.tab.click(*point)
@@ -315,7 +332,28 @@ class Observation:
         frame, _, index = self.regions[number]
         region = self.readings[frame][2]["scrollRegions"][index]
         available = region["position"] if action.get("direction") == "up" else region["remaining"]
-        return available > 0, region["choices"], available
+        matching = self.readings[frame][2]["matching"]
+        return available > 0, matching, region["choices"], available
+
+    async def scroll_action(self, action):
+        if action.get("direction") not in ("up", "down"):
+            has_up = any(region["position"] > 0 for _, _, data in self.readings.values()
+                         for region in data["scrollRegions"] if data["matching"])
+            action = {**action, "direction": "up" if has_up else "down"}
+        region = action.get("region")
+        target = action.get("target")
+        if type(target) is int and target in self.targets and region is None:
+            await self.scroll(*await self.control_point(self.targets[target]), self.scroll_distance(action))
+            return
+        if type(region) is not int or region not in self.regions or not self.region_score(region, action)[0]:
+            region = max(self.regions, key=lambda identifier: self.region_score(identifier, action), default=None)
+        if region is not None and self.region_score(region, action)[0]:
+            await self.scroll_region({**action, "region": region})
+            return
+        point = await self.position(action) if "x" in action and "y" in action else (
+            VIEWPORT["width"] * 0.72, VIEWPORT["height"] / 2
+        )
+        await self.scroll(*point, self.scroll_distance(action))
 
     async def scroll_region(self, action):
         number = action.get("region")
@@ -415,7 +453,7 @@ class Observation:
                 if (left >= right || top >= bottom) continue;
                 for (const [px, py] of [[.5, .5], [.25, .5], [.75, .5], [.5, .25], [.5, .75]]) {
                     const x = left + (right - left) * px, y = top + (bottom - top) * py;
-                    if (el.contains(document.elementFromPoint(x, y))) return [x, y];
+                    if (el.contains(el.getRootNode().elementFromPoint(x, y))) return [x, y];
                 }
             }
             return null;
@@ -447,7 +485,15 @@ class Observation:
         frame = next(iter(self.frames.values()))
         while frame and frame in self.readings:
             world, _, _ = self.readings[frame]
-            hit = await frame.evaluate(self.expression(frame, f"document.elementFromPoint({x}, {y})"),
+            hit = await frame.evaluate(self.expression(frame, f"""(() => {{
+                let el = document.elementFromPoint({x}, {y});
+                while (el?.shadowRoot) {{
+                    const inner = el.shadowRoot.elementFromPoint({x}, {y});
+                    if (!inner || inner === el) break;
+                    el = inner;
+                }}
+                return el;
+            }})()"""),
                                        world, group=self.group)
             if not hit:
                 break

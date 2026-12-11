@@ -19,6 +19,7 @@ Available actions
 - {"action":"choose","target":3,"option":1} selects an option from a control that contains an "options" array.
 - {"action":"scroll","direction":"down"} scrolls down. Use "up" to scroll back.
   Supply a "region" ID from an area's "scrollRegions" to scroll that panel.
+  If the panel has no region ID, omit it or provide screenshot coordinates x and y.
 - {"action":"point","x":400,"y":500} clicks a point without a control ID.
   Use coordinates from 0 to 999 from the upper-left corner of the screenshot.
   Add "submit":true to any click or point that validates or submits an answer,
@@ -37,7 +38,8 @@ Available actions
 - {"action":"done","evidence":"exact visible text"} reports confirmed completion.
 - {"action":"blocked","note":"explain what help is needed"} requests intervention.
 
-Read the current question, instructions, and any photos or diagrams in the screenshot.
+Read the current question and instructions. The first image is the browser view.
+Extra images are complete illustrations from the same question, even when clipped in the viewport.
 Scroll within the quiz panel if an illustration or the question text is clipped.
 For a checkbox or radio answer, return "click" with the ID of the answer itself.
 Set all applicable checkboxes and list choices. Before submitting, compare the selected answers with the
@@ -238,7 +240,7 @@ class LocalModel:
         self.log("success", f"Model discovery completed · {len(ids)} available")
         return ids
 
-    async def decide(self, observation, image, retry_note="", *, step, deep=False):
+    async def decide(self, observation, image, retry_note="", *, step, deep=False, illustrations=()):
         effort = "xhigh" if deep else "none"
         label = f"Step {step} · AI request"
         message = {}
@@ -262,6 +264,9 @@ class LocalModel:
             prompt += "\nYour previous action was invalid. " + retry_note + " Return the requested JSON."
         data_url = "data:image/jpeg;base64," + base64.b64encode(image).decode("ascii")
         content = [{"type": "text", "text": prompt}, {"type": "image_url", "image_url": {"url": data_url}}]
+        content.extend({"type": "image_url", "image_url": {
+            "url": "data:image/jpeg;base64," + base64.b64encode(picture).decode("ascii"),
+        }} for picture in illustrations)
         messages = [{"role": "system", "content": INSTRUCTIONS}, {"role": "user", "content": content}]
         try:
             response = await self.complete(messages, label, goal=observation.get("mode") == "goal",

@@ -15,12 +15,18 @@ from . import config
 from .ai_queue import AIQueue
 from .chrome import BrowserError, BrowserSetupError, Chrome, VIEWPORT
 from .driver import BrowserIntervention, NeedUser, NoVisibleEffect, Observation, PageChanged, picture_changed, readable_url
-from .login import fill_form
+from .login import fill_form, sign_in_origins
 from .model import InvalidAction, LocalModel, ModelError
 
 
 LOG = logging.getLogger(__name__)
 FAST_RECOVERY_LIMIT = 2
+SIGN_IN_MESSAGES = {
+    "missing": "Save a username and password in the session settings first.",
+    "site": "This tab uses a different sign-in site. Set its address under Edit session → Sign-in credentials.",
+    "unreadable": "Windows could not read these credentials. Enter them again in the session settings.",
+    "verification": "Complete the verification in Chrome, then continue automation.",
+}
 
 
 class Session:
@@ -79,7 +85,19 @@ class Session:
             self.event("state", "running")
             self.gate.set()
 
-    async def login(self, context, reason):
+    def can_read_course(self, url):
+        location = config.origin(url)
+        return self.mission.allows(url) and (
+            location == config.origin(self.mission.url) or location not in sign_in_origins(self.mission)
+        )
+
+    async def login(self, context, reason, *, automatic=False):
+        if automatic and self.mission.login_secret:
+            revision = self.revision
+            completed, message = await self.auto_sign_in(context, revision)
+            if completed or revision != self.revision:
+                return
+            reason = message or reason
         if self.lock is None:
             self.lock = asyncio.Event()
         self.set_manual("login", reason)
@@ -93,7 +111,7 @@ class Session:
                 self.lock.clear()
                 async with self.input_lock:
                     page, _ = await self.active_page(context)
-                    if page is None or not self.mission.allows(page.url):
+                    if page is None or not self.can_read_course(page.url):
                         self.event("intervention", "Open the quiz or return to an allowed course address before continuing.")
                         continue
                     try:
@@ -109,6 +127,47 @@ class Session:
             raise NeedUser("Chrome closed while waiting for you to finish.")
         finally:
             self.lock = None
+
+    async def auto_sign_in(self, context, revision):
+        page, _ = await self.active_page(context)
+        allowed = sign_in_origins(self.mission)
+        if page is None or config.origin(page.url) not in allowed:
+            return False, None
+        self.event("phase", "Signing in with saved credentials")
+        self.event("log", "Trying saved sign-in in Chrome.")
+        clock = asyncio.get_running_loop().time
+        deadline = clock() + 6
+        submitted = set()
+        while clock() < deadline and context.running() and revision == self.revision:
+            result = None
+            async with self.input_lock:
+                try:
+                    page, _ = await self.active_page(context)
+                    if page is None or revision != self.revision:
+                        return False, None
+                    location = config.origin(page.url)
+                    if submitted and self.can_read_course(page.url):
+                        try:
+                            await self.inspect_credentials(page)
+                        except BrowserIntervention:
+                            pass
+                        else:
+                            self.event("log", "Signed in. Continuing the quiz in Chrome.")
+                            return True, None
+                    if location in allowed:
+                        result = await fill_form(page, self.mission, submitted=submitted)
+                except (InvalidAction, BrowserError):
+                    pass
+            if result in {"email", "password"}:
+                submitted.add(result)
+                deadline = clock() + 12
+                self.event("log", f"Submitted the saved {result} on the sign-in site.")
+            elif result in {"unreadable", "verification"}:
+                return False, SIGN_IN_MESSAGES[result]
+            elif result == "unsupported":
+                return False, "The sign-in form needs your input in the Chrome panel."
+            await asyncio.sleep(0.25)
+        return False, "Automatic sign-in did not finish. Check the sign-in page in Chrome, then continue automation."
 
     async def inspect_credentials(self, page):
         observation = Observation(page, self.mission)
@@ -142,7 +201,8 @@ class Session:
                 if manual:
                     await self.login(context, "Open the quiz in the Chrome panel and sign in if prompted.")
                 elif status in {401, 403}:
-                    await self.login(context, f"The site returned HTTP {status}. Check access in the Chrome panel.")
+                    await self.login(context, f"The site returned HTTP {status}. Check access in the Chrome panel.",
+                                     automatic=True)
                 elif status and status >= 400:
                     raise NeedUser(f"The quiz site returned HTTP {status}. Open Chrome to check the address.")
                 else:
@@ -234,10 +294,10 @@ class Session:
                 return {"error": "The Chrome tab changed. Wait for the current page."}
             command = action["type"]
             if command == "credentials":
-                error = await fill_form(page, self.mission.login_origin, self.mission.login_secret)
-                if error:
-                    return {"error": error}
-                self.event("log", "Saved credentials filled in Chrome. Submit the sign-in form to continue.")
+                result = await fill_form(page, self.mission)
+                if result not in {"email", "password"}:
+                    return {"error": SIGN_IN_MESSAGES.get(result, "No supported sign-in form was found on this page.")}
+                self.event("log", "Saved sign-in fields filled in Chrome. Submit this step to continue.")
             elif command == "tab":
                 target = next((tab for tab in tabs if tab.target == action.get("target")), None)
                 if target is not None:
@@ -288,8 +348,9 @@ class Session:
                 continue
             if page is None:
                 raise NeedUser("The quiz tab was closed.")
-            if not self.mission.allows(page.url):
-                await self.login(context, "Chrome left the quiz site. Complete any sign-in, then return to the quiz.")
+            if not self.can_read_course(page.url):
+                await self.login(context, "Chrome left the quiz site. Complete any sign-in, then return to the quiz.",
+                                 automatic=True)
                 continue
             observation = Observation(page, self.mission)
             intervention = None
@@ -297,6 +358,7 @@ class Session:
             screen = fingerprint = None
             matching = False
             deep = False
+            sign_in = False
             try:
                 self.event("phase", "Reading the page")
                 frames = await observation.read()
@@ -326,7 +388,8 @@ class Session:
                     context_data["recovery"] = {"attempts": list(attempts), "try": self.recovery_hint(
                         failures, matching, drag_rejected,
                     )}
-                action = await model.decide(context_data, image, retry_note, step=step, deep=deep)
+                action = await model.decide(context_data, image, retry_note, step=step, deep=deep,
+                                            illustrations=await observation.illustrations() if matching else ())
                 await self.gate.wait()
                 if revision != self.revision:
                     continue
@@ -396,7 +459,7 @@ class Session:
                 elif kind == "wait":
                     if not await observation.changed():
                         raise NoVisibleEffect("No visible progress. Choose a different action or scroll region.")
-                elif kind == "scroll" and "target" in action and "region" not in action:
+                elif kind == "scroll":
                     if not await observation.changed(effect=True) and not picture_changed(image, await page.screenshot()):
                         raise NoVisibleEffect("This panel did not scroll. Choose another region or direction.")
                 elif kind == "click" and observation.matching_target(action):
@@ -412,6 +475,7 @@ class Session:
                 attempts.clear()
             except BrowserIntervention as exc:
                 intervention = str(exc)
+                sign_in = True
             except PageChanged as exc:
                 self.event("warning", str(exc))
                 failures = 0
@@ -447,7 +511,7 @@ class Session:
                 await observation.close()
             if intervention:
                 if revision == self.revision:
-                    await self.login(context, intervention)
+                    await self.login(context, intervention, automatic=sign_in)
                     failures = 0
                     read_failures = 0
                     retry_note = ""

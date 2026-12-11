@@ -17,7 +17,7 @@ import webview
 from pywintypes import error as WindowsError
 
 from .config import DATA_DIR, GOALS, MAX_ANSWER_DELAY, Mission, Settings, load_config, origin, save_config, web_url
-from .login import protect
+from .login import default_sign_in, protect
 from .model import ModelError
 from .runtime import Runtime
 
@@ -172,20 +172,24 @@ class Desktop:
                           "max_steps": limit, "extra_sites": sites, "answer_delay": delay}
                 username = data.get("login_username", "").strip()
                 password = data.get("login_password", "")
-                if username or password:
-                    if not username or not password or max(len(username), len(password)) > 1024:
-                        raise ValueError("Enter both a username and a password, up to 1,024 characters each.")
-                    login_url = web_url(data.get("login_origin", "").strip() or address)
-                    if origin(login_url)[0] != "https" and origin(login_url)[1] not in {"localhost", "127.0.0.1", "::1"}:
+                saved_address = current.login_origin if current else ""
+                sign_in_address = data.get("login_origin", saved_address).strip()
+                if data.get("remove_credentials") == "on" and not (username or password):
+                    values.update(login_origin="", login_secret="")
+                elif username or password or (current and current.login_secret and sign_in_address != saved_address):
+                    login_url = web_url(sign_in_address or default_sign_in(address))
+                    scheme, host, _ = origin(login_url)
+                    if scheme != "https" and host not in {"localhost", "127.0.0.1", "::1"}:
                         raise ValueError("Use an HTTPS address for the sign-in site.")
                     parts = urlsplit(login_url)
-                    try:
-                        secret = protect(username, password)
-                    except (OSError, WindowsError):
-                        return {"error": "Windows could not encrypt these credentials."}
-                    values.update(login_origin=f"{parts.scheme}://{parts.netloc}", login_secret=secret)
-                elif data.get("remove_credentials") == "on":
-                    values.update(login_origin="", login_secret="")
+                    values["login_origin"] = f"{parts.scheme}://{parts.netloc}"
+                    if username or password:
+                        if not username or not password or max(len(username), len(password)) > 1024:
+                            raise ValueError("Enter both a username and a password, up to 1,024 characters each.")
+                        try:
+                            values["login_secret"] = protect(username, password)
+                        except (OSError, WindowsError):
+                            return {"error": "Windows could not encrypt these credentials."}
                 mission = replace(current, **values) if current else Mission(**values)
             except (ValueError, KeyError, TypeError) as exc:
                 return {"error": str(exc)}

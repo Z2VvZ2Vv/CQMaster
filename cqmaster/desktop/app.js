@@ -373,7 +373,7 @@ function showMission(mission) {
   $("session-credentials").open = false;
   $("clear-credentials").hidden = !mission?.hasCredentials;
   text("credential-status", mission?.hasCredentials ?
-    "Credentials are saved on this PC. Enter both values to replace them or change the address." :
+    "Credentials are saved on this PC. Enter both values to replace them. You can edit the sign-in address separately." :
     "Saved credentials can fill a sign-in form from the Chrome panel.");
   text("mission-heading", editing ? "Edit session" : "New session");
   text("mission-submit", editing ? "Save session" : "Create session");

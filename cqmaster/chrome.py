@@ -95,6 +95,10 @@ class Chrome:
         self.process = process
         self.headless = headless
         self.browser = None
+        self.browser_session = None
+        self.sessions = {}
+        self.session_lock = asyncio.Lock()
+        self.tab_order = []
         self.viewports = {}
         self.closing = None
 
@@ -134,11 +138,12 @@ class Chrome:
                     await asyncio.sleep(0.1)
                 os.environ.setdefault("BROWSER_USE_SETUP_LOGGING", "false")
                 os.environ.setdefault("ANONYMIZED_TELEMETRY", "false")
-                from browser_use.browser import BrowserSession
+                os.environ.setdefault("BH_HOME", str(config.DATA_DIR / "browser-harness"))
+                from browser_use.browser import Browser
 
-                chrome.browser = BrowserSession(cdp_url=address, enable_default_extensions=False,
-                                                cross_origin_iframes=True, accept_downloads=False)
+                chrome.browser = Browser(cdp_url=address)
                 await chrome.browser.start()
+                chrome.browser_session = (await chrome.command("Target.attachToBrowserTarget"))["sessionId"]
                 await chrome.command("Browser.setDownloadBehavior", {"behavior": "deny"})
             return chrome
         except (BrowserSetupError, asyncio.CancelledError):
@@ -152,20 +157,34 @@ class Chrome:
     def running(self):
         return self.process.running()
 
+    async def harness(self, request, *, timeout=5):
+        # Use the per-Browser daemon selected by Browser Use 1.0.12. Its CLI
+        # helpers select a process-global daemon and would mix parallel sessions.
+        from browser_use.browser.browser import _daemon_request
+
+        reply = await asyncio.to_thread(_daemon_request, self.browser.name, request, timeout)
+        if "error" in reply:
+            raise RuntimeError(reply["error"])
+        return reply
+
     async def command(self, method, params=None, session=None, *, timeout=5):
+        if session is None and method.startswith(("Browser.", "Storage.")):
+            session = self.browser_session
         try:
-            async with asyncio.timeout(timeout):
-                return await self.browser.cdp_client.send_raw(method, params, session)
+            reply = await self.harness({"method": method, "params": params or {}, "session_id": session},
+                                       timeout=timeout)
+            return reply.get("result") or {}
         except Exception as exc:
             raise BrowserError(f"Chrome could not complete {method}.") from exc
 
     async def tabs(self):
-        try:
-            # Browser Use preserves the opening order of tabs, including popups.
-            return [Tab(self, tab.target_id, tab.url) for tab in self.browser.get_page_targets()
-                    if tab.url == "about:blank" or tab.url.startswith(("http://", "https://", "chrome-error:"))]
-        except (RuntimeError, ValueError) as exc:
-            raise BrowserError("Could not read the open Chrome tabs.") from exc
+        targets = (await self.command("Target.getTargets"))["targetInfos"]
+        pages = {item["targetId"]: item["url"] for item in targets if item["type"] == "page" and (
+            item["url"] == "about:blank" or item["url"].startswith(("http://", "https://", "chrome-error:"))
+        )}
+        known = [target for target in self.tab_order if target in pages]
+        self.tab_order = known + [target for target in pages if target not in known]
+        return [Tab(self, target, pages[target]) for target in self.tab_order]
 
     async def initial_tab(self):
         tab = latest_tab(await self.tabs())
@@ -198,10 +217,17 @@ class Chrome:
         finally:
             await asyncio.to_thread(self.process.close)
 
-    async def session(self, target):
+    async def session(self, target, *, iframe=False):
         try:
-            async with asyncio.timeout(5):
-                return (await self.browser.get_or_create_cdp_session(target, focus=False)).session_id
+            async with self.session_lock:
+                if target not in self.sessions:
+                    if iframe:
+                        result = await self.command("Target.attachToTarget", {"targetId": target, "flatten": True})
+                        self.sessions[target] = result["sessionId"]
+                    else:
+                        result = await self.harness({"meta": "switch_tab", "target_id": target})
+                        self.sessions[target] = result["session_id"]
+                return self.sessions[target]
         except Exception as exc:
             raise BrowserError("The Chrome tab or frame is no longer available.") from exc
 
@@ -260,23 +286,37 @@ class Tab:
         return (await self.command("Page.getFrameTree"))["frameTree"]["frame"]["loaderId"]
 
     async def frames(self):
-        root = (await self.command("Page.getFrameTree"))["frameTree"]["frame"]
-        try:
-            async with asyncio.timeout(5):
-                frames, sessions = await self.chrome.browser.get_all_frames()
-        except Exception as exc:
-            raise BrowserError("Could not read the Chrome page frames.") from exc
+        root = (await self.command("Page.getFrameTree"))["frameTree"]
         found = {}
-        pending = [root["id"]]
-        while pending:
-            identifier = pending.pop()
-            info = frames.get(identifier)
-            if not info or identifier in found:
-                continue
+
+        def add(tree, session, parent=None):
+            info = tree["frame"]
+            identifier = info["id"]
             url = info["url"] + info.get("urlFragment", "")
             found[identifier] = Frame(self.chrome, identifier, url, info["loaderId"],
-                                      info["parentFrameId"], sessions[info["frameTargetId"]])
-            pending.extend(reversed(info["childFrameIds"]))
+                                      parent, session)
+            for child in tree.get("childFrames", []):
+                add(child, session, identifier)
+
+        add(root, await self.chrome.session(self.target))
+        targets = (await self.chrome.command("Target.getTargets"))["targetInfos"]
+        pending = [target for target in targets if target["type"] == "iframe"]
+        while pending:
+            attached = False
+            for target in pending[:]:
+                parent = target.get("parentFrameId")
+                if parent not in found:
+                    continue
+                pending.remove(target)
+                try:
+                    session = await self.chrome.session(target["targetId"], iframe=True)
+                    tree = (await self.chrome.command("Page.getFrameTree", session=session))["frameTree"]
+                except BrowserError:
+                    continue
+                add(tree, session, parent)
+                attached = True
+            if not attached:
+                break
         return found
 
     async def mouse(self, kind, x, y, **params):

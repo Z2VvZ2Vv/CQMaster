@@ -12,7 +12,7 @@ from urllib.parse import parse_qs, urlsplit
 from cqmaster import config
 from cqmaster.ai_queue import AIQueue
 from cqmaster.model import LocalModel, ModelError
-from cqmaster.login import protect
+from cqmaster.login import default_sign_in, protect, sign_in_origins
 from cqmaster.runtime import Runtime, Session
 from cqmaster.ui import Desktop
 
@@ -38,10 +38,22 @@ class Fixture(BaseHTTPRequestHandler):
             self.reply('{"data":[{"id":"qwen-test"}]}', kind="application/json")
         elif path == "/locked/v1/models":
             self.send_error(401, "API key required")
-        elif path == "/sso":
+        elif path in {"/sso", "/sso-two-step"}:
             self.send_response(302)
-            self.send_header("Location", f"http://localhost:{self.server.server_port}/sso-sign-in")
+            stage = "sso-sign-in" if path == "/sso" else "sso-email"
+            self.send_header("Location", f"http://localhost:{self.server.server_port}/{stage}")
             self.end_headers()
+        elif path == "/sso-email":
+            self.reply("""<div id="auth"></div><script>
+                document.querySelector('#auth').attachShadow({mode:'open'}).innerHTML =
+                    '<form method="post"><label for="account">Email *</label>' +
+                    '<input id="account" name="account" type="text" autocomplete="off" required>' +
+                    '<button type="submit">Login</button></form>';
+                </script>""")
+        elif path == "/sso-password":
+            self.reply("""<form method="post"><label for="secret">Password</label>
+                <input id="secret" name="secret" type="password" required>
+                <button type="submit">Login</button></form>""")
         elif path == "/sso-sign-in":
             self.reply("""<form style="position:fixed;top:24px;left:40px">
                 <input id="username" type="email" autocomplete="username">
@@ -93,11 +105,16 @@ class Fixture(BaseHTTPRequestHandler):
                         : 'Association incorrecte') + '</h1><p>Gestes de glissement exécutés : ' + drags + '</p>';
                 };
                 </script>""")
+        elif path == "/iframe-paires":
+            self.reply(f'<iframe title="Quiz" width="1000" height="700" '
+                       f'src="http://localhost:{self.server.server_port}/paires-hors-ecran"></iframe>')
         elif path == "/paires-hors-ecran":
-            self.reply("""<h1>Association dans un panneau</h1>
+            self.reply("""<div id="widget"></div><template id="quiz">
+                <h1>Association dans un panneau</h1>
                 <button aria-expanded="false">Plan du cours</button>
                 <main style="width:630px;height:340px;overflow:auto">
-                  <p>Associez chaque destination à sa catégorie.</p><div style="height:490px"></div>
+                  <p>Associez chaque destination à sa catégorie.</p>
+                  <canvas width="460" height="440"></canvas><div style="height:45px"></div>
                   <div style="display:grid;grid-template-columns:1fr 1fr;gap:32px">
                     <section><h2><strong>Catégories :</strong></h2>
                       <article><div class="tile"><span>Fruits</span><span>A</span></div></article>
@@ -110,9 +127,15 @@ class Fixture(BaseHTTPRequestHandler):
                   </div><button id="submit">Valider</button><output></output>
                 </main>
                 <style>.tile {border:1px solid grey;height:48px;padding:8px} .tile span {margin-right:8px}</style>
+                </template>
                 <script>
-                const categories = [...document.querySelectorAll('section:first-child .tile')];
-                const possibilities = [...document.querySelectorAll('section:last-child .tile')];
+                const quiz = document.querySelector('#widget').attachShadow({mode:'open'});
+                quiz.append(document.querySelector('#quiz').content.cloneNode(true));
+                const diagram = quiz.querySelector('canvas').getContext('2d');
+                diagram.font = '32px sans-serif';
+                diagram.fillText('Fruits et légumes', 15, 80);
+                const categories = [...quiz.querySelectorAll('section:first-child .tile')];
+                const possibilities = [...quiz.querySelectorAll('section:last-child .tile')];
                 const chosen = new Map();
                 let selected;
                 for (const tile of categories) tile.onclick = ({isTrusted}) => { if (isTrusted) selected = tile; };
@@ -123,11 +146,11 @@ class Fixture(BaseHTTPRequestHandler):
                         selected = null;
                     }
                 };
-                document.querySelector('#submit').onclick = () => {
-                    document.body.innerHTML = chosen.get(categories[0]) === possibilities[1] &&
+                quiz.querySelector('#submit').onclick = () => {
+                    quiz.innerHTML = chosen.get(categories[0]) === possibilities[1] &&
                         chosen.get(categories[1]) === possibilities[0] ? '<h1>Associations validées</h1>' : 'Erreur';
                 };
-                const outline = document.querySelector('button');
+                const outline = quiz.querySelector('button');
                 setInterval(() => outline.setAttribute('aria-expanded', outline.getAttribute('aria-expanded') === 'false'), 75);
                 </script>""")
         elif path == "/cases":
@@ -228,7 +251,23 @@ class Fixture(BaseHTTPRequestHandler):
             self.reply("<h1>Réponse incorrecte</h1>")
 
     def do_POST(self):
-        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        path = urlsplit(self.path).path
+        if path in {"/sso-email", "/sso-password"}:
+            data = parse_qs(body.decode("utf-8"))
+            self.server.sign_in_submissions.append((path, data))
+            if path == "/sso-email" and data.get("account") == ["user@example.test"]:
+                location = "/sso-password"
+            elif path == "/sso-password" and data.get("secret") == ["demo"]:
+                location = f"http://127.0.0.1:{self.server.server_port}/cases"
+            else:
+                self.send_error(403)
+                return
+            self.send_response(303)
+            self.send_header("Location", location)
+            self.end_headers()
+            return
+        request = json.loads(body)
         content = request["messages"][-1]["content"]
         if not isinstance(content, list) or not content[1]["image_url"]["url"].startswith("data:image/jpeg;base64,/9j/"):
             self.send_error(422, "Capture JPEG requise")
@@ -250,7 +289,10 @@ class Fixture(BaseHTTPRequestHandler):
             action = {"action": "done", "evidence": "Toutes les associations sont confirmées"}
         elif "Association dans un panneau" in text:
             self.server.batch_requests.append(data)
+            self.server.diagram_seen |= len(request["messages"][-1]["content"]) > 2
             if len(self.server.batch_requests) == 1:
+                action = {"action": "scroll", "region": 0}
+            elif len(self.server.batch_requests) == 2:
                 action = {"action": "match", "pairs": [
                     {"source": find("Fruits")["id"], "destination": find("Pomme")["id"]},
                     {"source": find("Légumes")["id"], "destination": find("Carotte")["id"]}],
@@ -329,7 +371,31 @@ class Fixture(BaseHTTPRequestHandler):
                        kind="application/json")
 
 
-class SessionDeletion(unittest.TestCase):
+class SessionSettings(unittest.TestCase):
+    def test_netacad_default_and_updating_an_existing_sign_in_address(self):
+        course = "https://www.netacad.com/courses/quiz"
+        self.assertEqual(default_sign_in(course), "https://auth.netacad.com")
+        old = config.Mission("NetAcad", course, login_origin="https://www.netacad.com", login_secret="encrypted")
+        self.assertIn(config.origin("https://auth.netacad.com"), sign_in_origins(old))
+        custom = config.Mission("NetAcad", course, login_origin="https://accounts.example.test", login_secret="encrypted")
+        self.assertEqual(sign_in_origins(custom), {config.origin("https://accounts.example.test")})
+        lookalike = "https://www.netacad.com.example.test/quiz"
+        self.assertEqual(default_sign_in(lookalike), lookalike)
+        with TemporaryDirectory() as temporary, patch.object(config, "DATA_DIR", Path(temporary)):
+            config.save_config(config.Settings(), [old])
+            desktop = Desktop()
+            try:
+                result = desktop.save_mission({"id": old.id, "name": old.name, "url": course, "mode": "goal",
+                                               "goal": old.goal, "extra_sites": "", "login_origin": custom.login_origin})
+                self.assertEqual(result, {"id": old.id})
+                saved = config.load_config()[1][0]
+                self.assertEqual(saved.login_origin, custom.login_origin)
+                self.assertEqual(saved.login_secret, old.login_secret)
+            finally:
+                desktop._close()
+                desktop._runtime.thread.join(3)
+                desktop._runtime.loop.close()
+
     def test_deletion_removes_only_the_stopped_session_and_its_profile(self):
         with TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -376,6 +442,8 @@ class DesktopFlow(unittest.IsolatedAsyncioTestCase):
         self.server.invalid_evidence_checked = False
         self.server.match_requests = []
         self.server.batch_requests = []
+        self.server.diagram_seen = False
+        self.server.sign_in_submissions = []
         self.server.match_result = ""
         self.server.change_question = threading.Event()
         self.server.models_requested = threading.Event()
@@ -441,11 +509,13 @@ class DesktopFlow(unittest.IsolatedAsyncioTestCase):
 
     async def test_offscreen_matching_batch_and_live_ai(self):
         events = []
-        mission = config.Mission("Association", self.address + "/paires-hors-ecran", mode="auto", max_steps=5)
+        mission = config.Mission("Association", self.address + "/iframe-paires", mode="auto", max_steps=6,
+                                 extra_sites=f"http://localhost:{self.server.server_port}")
         session = Session(mission, lambda _, kind, value: events.append((kind, value)) if kind != "preview" else None)
         await asyncio.wait_for(session.run(self.settings, False), 45)
         self.assertEqual(events[-1], ("state", "done"), events)
-        self.assertEqual(len(self.server.batch_requests), 2)
+        self.assertEqual(len(self.server.batch_requests), 3)
+        self.assertTrue(self.server.diagram_seen)
         self.assertTrue(any(kind == "turn" and value["status"] == "Receiving" and value["reasoning"]
                             for kind, value in events))
         self.assertTrue(any(kind == "turn" and value["answer"] == "Fruits → Pomme, Légumes → Carotte"
@@ -589,6 +659,23 @@ class DesktopFlow(unittest.IsolatedAsyncioTestCase):
             if not task.done():
                 task.cancel()
                 await task
+
+    async def test_saved_sign_in_submits_email_then_password_and_continues(self):
+        events = []
+        site = f"http://localhost:{self.server.server_port}"
+        job = config.Mission("Sign-in", self.address + "/sso-two-step", mode="auto", max_steps=8,
+                             login_origin=site, login_secret=protect("user@example.test", "demo"), extra_sites=site)
+        session = Session(job, lambda _, kind, value: events.append((kind, value)) if kind != "preview" else None)
+        await asyncio.wait_for(session.run(self.settings, False), 45)
+        self.assertEqual(events[-1], ("state", "done"), events)
+        self.assertNotIn(("state", "login"), events)
+        self.assertEqual(self.server.sign_in_submissions, [
+            ("/sso-email", {"account": ["user@example.test"]}),
+            ("/sso-password", {"secret": ["demo"]}),
+        ])
+        signed_in = events.index(("log", "Signed in. Continuing the quiz in Chrome."))
+        first_request = next(i for i, (kind, _) in enumerate(events) if kind == "turn")
+        self.assertLess(signed_in, first_request)
 
     async def test_validation_delay_can_be_interrupted_by_manual_control(self):
         countdowns = []

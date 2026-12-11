@@ -4,7 +4,7 @@ CQMaster is a Windows app that runs quizzes in Google Chrome using an OpenAI-com
 
 ## Launch
 
-Double-click `dist\CQMaster.exe`. CQMaster uses Microsoft Edge WebView2 for its desktop interface and [Browser Use 0.12.5](https://pypi.org/project/browser-use/0.12.5/) to control the installed Google Chrome. CQMaster's own quiz runner selects answers and checks their effect. Its light and dark colors follow the Windows app theme.
+Double-click `dist\CQMaster.exe`. CQMaster uses Microsoft Edge WebView2 for its desktop interface and [Browser Use 1.0.12](https://pypi.org/project/browser-use/1.0.12/) to control the installed Google Chrome. The Browser Use helper runs locally for each Chrome session. CQMaster's quiz runner selects answers and verifies their effect. Its light and dark colors follow the Windows app theme.
 
 To run from source, double-click `CQMaster.cmd`. If the executable is missing, the launcher uses Python 3.11 or later and installs dependencies in `.venv` on first launch.
 
@@ -26,13 +26,13 @@ CQMaster starts with reasoning off. After two failed actions in a row or a repor
 2. Select **Start** to begin automation or **Open Chrome** to use the page manually first. When a sign-in or verification interrupts automation, finish it in the Chrome panel and select **Continue automation** once the quiz is visible. CQMaster continues in the same Chrome session.
 3. Use a separate session for each account. **Control Chrome** pauses automation so you can click, scroll, drag, type, or switch tabs in the panel. **Resume automation** rereads the current page. **Stop** closes that session’s Chrome process.
 
-In **Edit session**, open **Sign-in credentials** to save a username and password. Set the sign-in address if your school or provider uses a separate login site. When Chrome asks you to sign in, select **Fill saved sign-in**, submit the form, and then continue automation. Windows encrypts these credentials for the current Windows user. The model receives quiz observations after sign-in.
+In **Edit session**, open **Sign-in credentials** to save a username and password. NetAcad courses use `https://auth.netacad.com` by default. For other providers, enter the separate sign-in address if needed. With **Start**, CQMaster can fill and submit an email page followed by a password page, then continue when the quiz loads. If the site asks for verification or needs manual input, use the Chrome panel and select **Continue automation** when back on the quiz. **Fill saved sign-in** is also available in the manual Chrome panel. Windows encrypts the credentials for the current Windows user.
 
 Set **Wait before validating an answer** in the session settings to delay automated submissions. CQMaster shows the countdown in the Chrome panel and rereads the question if it changes before validation.
 
 To delete a session, stop it first if it is running, then select **Edit**, **Delete session**, and confirm. CQMaster removes the session and its saved Chrome profile from the PC.
 
-Add extra course addresses in the session’s **Advanced options** if a course spans several origins. CQMaster recognizes category and possibility controls inside scrolling quiz panels. It scrolls to the choices, clicks the category and its answer, and verifies a visible change before applying the next pair.
+Add extra course addresses in the session’s **Advanced options** if a course spans several origins. CQMaster reads category and possibility controls inside embedded quiz panels and includes matching illustrations with the browser view. It scrolls to the choices, clicks the category and its answer, and verifies a visible change before applying the next pair.
 
 ## Read logs and monitor the model
 
@@ -46,7 +46,7 @@ Configuration, Chrome profiles, and the rotating `CQMaster.log` file are stored 
 
 Install Python 3.11 or newer, open the repository folder in File Explorer, and double-click **Build CQMaster.cmd**. The first build goes online to install dependencies. When the console reports success, find the executable at `dist\CQMaster.exe`.
 
-The script uses the exact Browser Use pin from `requirements.txt`. Browser Use 1.0 replaces the `BrowserSession` API used here and changes the packaging of the browser runner. See the [Browser Use migration guide](https://github.com/browser-use/browser-use/blob/1.0.12/MIGRATING.md).
+The script uses the exact Browser Use pin from `requirements.txt` and includes its local helper in the executable.
 
 To bundle uBlock Origin Lite, save the official Chromium ZIP for the version in `cqmaster/chrome.py` as `cqmaster\uBOLite.chromium.zip` before building. With the default build, the app downloads and verifies the archive on first use.
 

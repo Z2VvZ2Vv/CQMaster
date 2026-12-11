@@ -1,4 +1,17 @@
 () => {
+    const roots = [document];
+    for (const root of roots) {
+        for (const node of root.querySelectorAll('*')) {
+            if (node.shadowRoot) roots.push(node.shadowRoot);
+        }
+    }
+    const all = selector => roots.flatMap(root => Array.from(root.querySelectorAll(selector)));
+    const inside = (container, el) => {
+        for (let node = el; node; node = node.parentElement || node.getRootNode().host) {
+            if (node === container) return true;
+        }
+        return false;
+    };
     const compact = (value, limit) => (value || "").replace(/\s+/g, " ").trim().slice(0, limit);
     const visible = (el) => {
         const box = el.getBoundingClientRect();
@@ -7,7 +20,7 @@
     const hit = (el, box) => {
         const left = Math.max(0, box.left), right = Math.min(innerWidth, box.right);
         const top = Math.max(0, box.top), bottom = Math.min(innerHeight, box.bottom);
-        return left < right && top < bottom && el.contains(document.elementFromPoint(
+        return left < right && top < bottom && el.contains(el.getRootNode().elementFromPoint(
             (left + right) / 2, (top + bottom) / 2));
     };
     const labels = (el) => Array.from(el.labels || []).map(label => label.innerText).join(" ");
@@ -17,23 +30,24 @@
         || (el.matches('input[type=button],input[type=submit]') ? el.value : "")
         || el.getAttribute("title") || el.innerText || el.getAttribute("alt")
         || el.getAttribute("placeholder") || "", 230);
-    const auth = Array.from(document.querySelectorAll(
+    const auth = all(
         'input[type=password],input[autocomplete~=username],input[autocomplete~=current-password],input[autocomplete~=one-time-code],' +
         'iframe[src*="/recaptcha/api2/bframe"],' +
         'iframe[src*="hcaptcha"][title*="challenge"],iframe[src*="turnstile"][title*="challenge"]'
-    )).some(visible);
+    ).some(visible);
     const selector = 'button,a[href],input,select,summary,[role=button],[role=link],' +
         '[role=radio],[role=checkbox],[role=switch],[role=option],[role=tab],[role=combobox],' +
         '[role=menuitem],[role=menuitemradio],[role=menuitemcheckbox],[role=treeitem],' +
         '[draggable=true],[aria-grabbed],[aria-dropeffect],[role=listitem],[role=listbox],[data-drop-target],' +
         '[onclick],[tabindex]:not([tabindex="-1"])';
-    const body = document.body?.innerText || "";
+    const body = [document.body?.innerText || "", ...roots.slice(1).flatMap(root =>
+        Array.from(root.children, el => el.innerText || ""))].join("\n");
     const categoryCaption = /^(?:cat[ée]gor(?:ies|y))\s*[:：]?$/i;
     const possibilityCaption = /^(?:possibilit(?:[ée]s|ies|y)|options|choices|choix)\s*[:：]?$/i;
     const center = (box) => (box.left + box.right) / 2;
     let columns = null;
     if (/cat[ée]gor(?:ies|y)/i.test(body)) {
-        const captions = Array.from(document.querySelectorAll('h1,h2,h3,h4,h5,h6,legend,th,[role=heading],span,div,strong,p'))
+        const captions = all('h1,h2,h3,h4,h5,h6,legend,th,[role=heading],span,div,strong,p')
             .filter(el => (el.textContent || "").length < 65 && visible(el));
         const category = captions.find(el => categoryCaption.test(compact(el.textContent, 60)));
         const possibility = captions.find(el => possibilityCaption.test(compact(el.textContent, 60)));
@@ -63,10 +77,10 @@
         }
         return compact(copy.textContent, 230) || label;
     };
-    const elementsToRead = new Set(document.querySelectorAll(selector));
+    const elementsToRead = new Set(all(selector));
     if (columns) {
         const rows = new Set();
-        for (const el of document.querySelectorAll('div,li,span,td,p')) {
+        for (const el of all('div,li,span,td,p')) {
             const box = el.getBoundingClientRect();
             const label = choiceLabel(el);
             if (el.closest(selector) || el.querySelector(selector) || !matchSide(box) || !visible(el) ||
@@ -139,32 +153,37 @@
     const root = document.scrollingElement;
     const scrollElements = [];
     const scrollRegions = [];
-    for (const el of [root, ...document.querySelectorAll('main,section,article,div,aside,[role=region]')]) {
+    for (const el of new Set([root, ...all('*')])) {
         if (!el || el.scrollHeight <= el.clientHeight + 8 || !visible(el) ||
             (el !== root && !/auto|scroll|overlay/.test(getComputedStyle(el).overflowY))) continue;
         const box = el.getBoundingClientRect();
         if (el !== root && (box.width < 100 || box.height < 80 || box.bottom <= 0 || box.top >= innerHeight)) continue;
-        const choices = elements.filter(({active}) => el.contains(active)).length;
+        const choices = elements.filter(({active}) => inside(el, active)).length;
         scrollElements.push(el);
         scrollRegions.push({label: compact(el.getAttribute("aria-label") || el.getAttribute("title"), 80),
             position: Math.round(el.scrollTop), remaining: Math.round(el.scrollHeight - el.clientHeight - el.scrollTop),
             choices});
     }
-    const displayedValues = Array.from(document.querySelectorAll(
+    const displayedValues = all(
         'textarea[readonly],textarea:disabled,input[type=text][readonly],input[type=text]:disabled'
-    )).filter(el => visible(el) && !el.closest('[aria-hidden=true],[inert]'))
+    ).filter(el => visible(el) && !el.closest('[aria-hidden=true],[inert]'))
         .map(el => compact(el.value, 700)).filter(Boolean);
-    const progress = Array.from(document.querySelectorAll('progress,[role=progressbar]')).filter(visible)
+    const progress = all('progress,[role=progressbar]').filter(visible)
         .slice(0, 16).map(el => ({
             label: name(el), value: el.getAttribute("aria-valuetext") || el.getAttribute("aria-valuenow") ||
                 el.getAttribute("value"), max: el.getAttribute("aria-valuemax") || el.getAttribute("max"),
         })).filter(item => item.label && item.value !== null);
+    const figures = all('img,canvas').filter(el => {
+        const box = el.getBoundingClientRect();
+        return columns && visible(el) && box.width >= 150 && box.height >= 90 &&
+            box.bottom <= columns.start + 10 && box.bottom >= columns.start - 1600;
+    }).sort((a, b) => b.getBoundingClientRect().bottom - a.getBoundingClientRect().bottom).slice(0, 2);
     return {
-        elements, scrollElements,
+        elements, scrollElements, figures,
         data: {auth, controls, matching: Boolean(columns), progress, scrollRegions,
-            headings: Array.from(document.querySelectorAll('h1,h2,h3,h4,legend,[role=heading]')).filter(visible)
+            headings: all('h1,h2,h3,h4,legend,[role=heading]').filter(visible)
                 .map(el => name(el)).slice(0, 60),
-            images: Array.from(document.images).filter(el => visible(el) && el.width >= 160 && el.height >= 100)
+            images: all('img').filter(el => visible(el) && el.width >= 160 && el.height >= 100)
                 .map(el => el.currentSrc || el.src).slice(0, 12),
             text: [body.trim().slice(0, 6500),
             ...displayedValues].join("\n").slice(0, 8500),
