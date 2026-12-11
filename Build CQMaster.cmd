@@ -16,25 +16,20 @@ if not exist ".venv\Scripts\python.exe" (
 if errorlevel 1 goto failed
 
 set "PYINSTALLER_CONFIG_DIR=%~dp0build\cache"
-if exist "cqmaster\uBOLite.chromium.zip" (
-    call :build --add-data "%~dp0cqmaster\uBOLite.chromium.zip:cqmaster"
-) else (
-    call :build
-)
+set "CQMASTER_EXTENSION_DATA="
+if exist "cqmaster\uBOLite.chromium.zip" set CQMASTER_EXTENSION_DATA=--add-data "../cqmaster/uBOLite.chromium.zip:cqmaster"
+
+".venv\Scripts\python.exe" -m PyInstaller --noconfirm --windowed --onefile ^
+    --name CQMaster --icon "%~dp0cqmaster\desktop\CQMaster.ico" ^
+    --distpath dist --workpath "build/portable" --specpath build ^
+    --add-data "%~dp0cqmaster\observe.js:cqmaster" --add-data "%~dp0cqmaster\desktop:cqmaster/desktop" ^
+    --collect-data browser_use --copy-metadata browser-use %CQMASTER_EXTENSION_DATA% "%~dp0main.py"
 if errorlevel 1 goto failed
 if not exist "dist\CQMaster.exe" goto failed
 echo.
 echo Built "%~dp0dist\CQMaster.exe"
 if /i not "%~1"=="--no-pause" pause
 exit /b 0
-
-:build
-".venv\Scripts\python.exe" -m PyInstaller --noconfirm --windowed --onefile ^
-    --name CQMaster --icon "%~dp0cqmaster\desktop\CQMaster.ico" ^
-    --distpath dist --workpath "build/portable" --specpath build ^
-    --add-data "%~dp0cqmaster\observe.js:cqmaster" --add-data "%~dp0cqmaster\desktop:cqmaster/desktop" ^
-    --collect-data browser_use --copy-metadata browser-use %* "%~dp0main.py"
-exit /b %errorlevel%
 
 :failed
 echo.
