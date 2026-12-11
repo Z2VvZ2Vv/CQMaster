@@ -18,7 +18,7 @@ Open **Settings**, enter the local API address, and select **Discover models**. 
 
 The default address is `http://pop-os-comfyui.tail917fd3.ts.net:8080`. Windows must be able to reach it over your Tailscale network. CQMaster sends a Chrome screenshot with each decision, so the selected model must accept images.
 
-CQMaster starts with reasoning off. After two failed actions in a row or a reported obstacle, it makes one `xhigh` request before offering control in the Chrome panel. Successful actions return the session to fast mode. When the API rejects a reasoning setting, CQMaster records the fallback in **Advanced logs**.
+CQMaster starts with reasoning off. After two failed actions in a row or a reported obstacle, it makes one `xhigh` request before offering control in the Chrome panel. Successful actions return the session to fast mode. When the API rejects a reasoning setting, CQMaster records the fallback in **Advanced Logs**.
 
 ## Run a quiz
 
@@ -36,7 +36,7 @@ Add extra course addresses in the session’s **Advanced options** if a course s
 
 ## Read logs and monitor the model
 
-**Live AI responses** shows the answer, a short explanation, and any reasoning text returned by the model server. Updates arrive as the server streams them, or together if the server responds with a single JSON object. Expand **Advanced logs** below the feed to see browser and API events. **AI activity** shows shared queue positions, wait times, HTTP status codes, and connection failures.
+**Live AI responses** shows the answer, a short explanation, and any reasoning text returned by the model server. Updates arrive as the server streams them, or together if the server responds with a single JSON object. Expand **Advanced Logs** under **Goal** to see browser and API events. **AI activity** shows shared queue positions, wait times, HTTP status codes, and connection failures.
 
 CQMaster sends one AI request at a time by default. Change **Simultaneous AI requests** in **Settings** if your server handles more concurrent work. Chrome sessions can run in parallel while they share those request slots.
 
