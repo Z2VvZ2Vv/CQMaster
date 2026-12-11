@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; connect-src 'self'; form-action 'none'; object-src 'none'; base-uri 'none'">
+  <title>CQMaster</title>
+  <link rel="icon" href="CQMaster.ico">
+  <link rel="stylesheet" href="style.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar" aria-label="Main navigation">
+      <button class="brand plain" id="home" type="button" aria-label="CQMaster home">
+        <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
+        <strong>CQMaster</strong>
+      </button>
+      <button class="button button-new" type="button" data-do="new">
+        <span class="glyph" aria-hidden="true">&#xE710;</span>New session
+      </button>
+      <div class="sidebar-heading"><h2>Sessions</h2><span id="session-count"></span></div>
+      <nav class="sessions" id="sessions" aria-label="Sessions"></nav>
+      <div class="sidebar-foot">
+        <button class="nav-button" id="ai-nav" type="button" data-do="activity">
+          <span class="glyph" aria-hidden="true">&#xE9D9;</span>AI activity
+        </button>
+        <button class="nav-button" id="settings-nav" type="button" data-do="settings">
+          <span class="glyph" aria-hidden="true">&#xE713;</span>Settings
+        </button>
+        <div class="model-strip">
+          <span class="model-symbol glyph" aria-hidden="true">&#xE950;</span>
+          <div><span class="model-caption">Local model</span><strong id="sidebar-model">—</strong></div>
+        </div>
+      </div>
+    </aside>
+
+    <div class="workspace">
+      <header class="commandbar">
+        <div class="breadcrumbs"><span>Workspace</span><span class="glyph" aria-hidden="true">&#xE76C;</span><strong id="breadcrumb">Sessions</strong></div>
+        <div class="command-status">
+          <span class="activity-count" id="activity-count" hidden></span>
+          <button class="queue-shortcut" id="queue-shortcut" type="button" data-do="activity" hidden>
+            <span class="glyph" aria-hidden="true">&#xE9D9;</span><span id="queue-shortcut-text"></span>
+          </button>
+        </div>
+      </header>
+
+      <main class="content" id="workspace">
+        <div class="notice" role="status" id="notice" hidden></div>
+        <section class="empty" id="empty-view">
+          <div class="empty-art" aria-hidden="true">
+            <div class="empty-mock">
+              <span class="mock-head"><i></i><i></i><i></i></span>
+              <span class="mock-body"><i></i><i></i><i></i></span>
+            </div>
+            <span class="empty-spark glyph">&#xE73E;</span>
+          </div>
+          <h1>Set up your first quiz</h1>
+          <p>Choose a site and a goal. Watch Chrome while the model works.</p>
+          <button class="button primary" type="button" data-do="new"><span class="glyph" aria-hidden="true">&#xE710;</span>New session</button>
+        </section>
+
+        <section class="session-view" id="session-view" hidden>
+          <header class="page-head">
+            <div class="page-title">
+              <div class="session-meta"><span id="mode-label"></span><span class="separator" aria-hidden="true"></span><span id="session-host"></span></div>
+              <h1 id="session-title"></h1>
+            </div>
+            <div class="actions" id="actions"></div>
+          </header>
+          <div class="login-info" id="login-info" hidden>
+            <span class="glyph" aria-hidden="true">&#xE72E;</span>
+            <p id="intervention-message"></p>
+          </div>
+          <div class="session-grid">
+            <section class="card browser-card" aria-labelledby="preview-title">
+              <header class="card-head">
+                <h2 id="preview-title"><span class="glyph" aria-hidden="true">&#xE774;</span>Chrome</h2>
+                <button class="icon-button" id="expand-chrome" type="button" aria-label="Expand Chrome panel" aria-pressed="false" title="Expand Chrome panel"><span class="glyph" aria-hidden="true">&#xE740;</span></button>
+              </header>
+              <div class="browser-toolbar" id="browser-toolbar" hidden>
+                <button class="icon-button" type="button" data-browser="back" aria-label="Back" title="Back"><span class="glyph" aria-hidden="true">&#xE72B;</span></button>
+                <button class="icon-button" type="button" data-browser="forward" aria-label="Forward" title="Forward"><span class="glyph" aria-hidden="true">&#xE72A;</span></button>
+                <button class="icon-button" type="button" data-browser="reload" aria-label="Reload page" title="Reload page"><span class="glyph" aria-hidden="true">&#xE72C;</span></button>
+                <button class="icon-button" type="button" data-browser="home" aria-label="Open quiz address" title="Open quiz address"><span class="glyph" aria-hidden="true">&#xE80F;</span></button>
+                <select id="chrome-tab" aria-label="Chrome tab"></select>
+              </div>
+              <div class="viewport" id="chrome-surface" tabindex="-1" aria-label="Interactive Chrome page" aria-describedby="browser-keys">
+                <img id="preview" draggable="false" alt="Latest screenshot of the Chrome session" hidden>
+                <div class="preview-empty" id="preview-empty">
+                  <span class="glyph" aria-hidden="true">&#xE8A7;</span>
+                  <p id="preview-hint">Start the session to see Chrome here.</p>
+                </div>
+              </div>
+              <p class="browser-keys" id="browser-keys" hidden>Click the page to type. Shift+Esc returns focus to CQMaster.</p>
+              <p class="form-status error browser-input-status" id="browser-input-status" role="status" hidden></p>
+              <footer class="browser-foot"><span class="status" id="preview-status"><i></i><span></span></span><span id="preview-step" hidden></span></footer>
+            </section>
+            <div class="context-col">
+              <section class="card goal-card" aria-labelledby="goal-title">
+                <header class="card-head"><h2 id="goal-title"><span class="glyph" aria-hidden="true">&#xE81E;</span>Goal</h2></header>
+                <div class="goal-body">
+                  <p id="session-goal"></p>
+                  <div class="progress-data"><span id="step-label">Steps</span><strong id="step-count">—</strong></div>
+                  <progress id="steps" max="150" value="0" aria-label="Steps used"></progress>
+                  <p id="progress-basis" class="progress-basis" hidden></p>
+                </div>
+              </section>
+              <section class="card journal-card" aria-labelledby="journal-title">
+                <header class="card-head"><h2 id="journal-title"><span class="glyph" aria-hidden="true">&#xE9D9;</span>Session log</h2></header>
+                <div class="journal" id="journal" role="log" tabindex="0" aria-labelledby="journal-title"></div>
+              </section>
+            </div>
+          </div>
+        </section>
+
+        <section class="activity-view" id="activity-view" hidden>
+          <header class="page-head">
+            <div class="page-title"><h1>AI activity</h1><p>Track requests from your sessions and model discovery.</p></div>
+          </header>
+          <div class="activity-grid">
+            <section class="card queue-card" aria-labelledby="queue-title">
+              <header class="card-head"><h2 id="queue-title"><span class="glyph" aria-hidden="true">&#xE8FD;</span>Request queue</h2><span id="queue-limit" class="read-only"></span></header>
+              <div class="queue-group"><h3>In flight <span id="inflight-count"></span></h3><div id="queue-active"></div></div>
+              <div class="queue-group"><h3>Waiting locally <span id="waiting-count"></span></h3><div id="queue-waiting"></div></div>
+            </section>
+            <section class="card ai-log-card" aria-labelledby="ai-log-title">
+              <header class="card-head"><h2 id="ai-log-title"><span class="glyph" aria-hidden="true">&#xE9D9;</span>AI log</h2></header>
+              <div class="journal" id="ai-journal" role="log" tabindex="0" aria-labelledby="ai-log-title"></div>
+            </section>
+          </div>
+        </section>
+
+        <section class="settings-view" id="settings-view" hidden>
+          <header class="page-head">
+            <div class="page-title"><h1>AI settings</h1><p>Connect CQMaster to the server hosting your model.</p></div>
+          </header>
+          <form id="settings-form" class="card settings-card">
+            <header class="card-head"><h2><span class="glyph" aria-hidden="true">&#xE950;</span>Model server</h2></header>
+            <div class="settings-fields">
+              <label class="field"><span>Local API address</span><input id="api" name="api" required spellcheck="false" autocomplete="off"></label>
+              <div class="model-row">
+                <label class="field"><span>API key <small>Optional, kept until the app closes</small></span><input id="api-key" name="key" type="password" autocomplete="off"></label>
+                <button class="button secondary" type="button" id="clear-key" hidden>Clear key</button>
+              </div>
+              <div class="model-row">
+                <label class="field"><span>Model ID</span><input id="model" name="model" list="models" spellcheck="false" autocomplete="off" required><datalist id="models"></datalist></label>
+                <button class="button secondary" type="button" id="detect">Discover models</button>
+              </div>
+              <label class="field parallel-field"><span>Reasoning effort</span>
+                <select id="reasoning-effort" name="reasoning_effort">
+                  <option value="none">Off</option>
+                  <option value="low">Low</option>
+                  <option value="high">High</option>
+                  <option value="xhigh" selected>Extra high (xhigh)</option>
+                </select>
+              </label>
+              <label class="field parallel-field"><span>Simultaneous AI requests</span><input id="parallel-requests" name="parallel_requests" type="number" min="1" max="8" required><small>Extra requests wait in the local queue.</small></label>
+              <p class="form-status" id="settings-status" role="status" hidden></p>
+            </div>
+            <footer class="card-footer">
+              <button class="button secondary" type="button" data-do="cancel-settings">Cancel</button>
+              <button class="button primary" type="submit">Save settings</button>
+            </footer>
+          </form>
+          <section class="card vision-card">
+            <span class="vision-icon glyph" aria-hidden="true">&#xEB9F;</span>
+            <div><h2>Question analysis</h2><p>Each decision includes the page text and a screenshot. Choose a model that supports images to read quiz photos and diagrams.</p></div>
+          </section>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <dialog id="mission-dialog" aria-labelledby="mission-heading">
+    <form id="mission-form">
+      <header class="dialog-head">
+        <h2 id="mission-heading">New session</h2>
+        <button class="icon-button" id="dismiss" type="button" aria-label="Close"><span class="glyph" aria-hidden="true">&#xE711;</span></button>
+      </header>
+      <div class="dialog-fields">
+        <label class="field"><span>Session or account name</span><input name="name" maxlength="80" placeholder="For example, Networking course" required autofocus></label>
+        <label class="field"><span>Course or quiz address</span><input name="url" required spellcheck="false" autocomplete="off" placeholder="https://"></label>
+        <fieldset class="mode"><legend>Mode</legend>
+          <label><input name="mode" type="radio" value="goal"><span><strong>Goal</strong><small>Keep going toward a goal</small></span></label>
+          <label><input name="mode" type="radio" value="auto"><span><strong>Auto</strong><small>Complete one quiz</small></span></label>
+        </fieldset>
+        <label class="field"><span>Goal to achieve</span><textarea name="goal" rows="2" maxlength="2500"></textarea></label>
+        <label class="field answer-delay-field"><span>Wait before validating an answer</span>
+          <span class="duration-input"><input name="answer_delay" type="number" min="0" max="300" step="1" value="0" required aria-describedby="answer-delay-help"><span>seconds</span></span>
+          <small id="answer-delay-help">Use 0 for immediate validation.</small>
+        </label>
+        <details id="advanced" class="advanced">
+          <summary>Advanced options</summary>
+          <label class="field" id="step-setting"><span>Maximum steps</span><input name="max_steps" type="number" min="1" max="1000" aria-describedby="step-setting-help" required></label>
+          <p id="step-setting-help" class="step-setting-help">Auto mode stops at this limit.</p>
+          <label class="field"><span>Additional course addresses <small>Separate addresses with spaces</small></span><input name="extra_sites" spellcheck="false"></label>
+        </details>
+        <p class="form-status" id="mission-status" role="status" hidden></p>
+      </div>
+      <footer class="card-footer">
+        <button class="button danger" id="delete-mission" type="button" hidden>Delete session</button>
+        <button class="button secondary" id="cancel" type="button">Cancel</button>
+        <button class="button primary" type="submit" id="mission-submit">Create session</button>
+      </footer>
+    </form>
+  </dialog>
+
+  <dialog id="delete-dialog" aria-labelledby="delete-heading" aria-describedby="delete-message">
+    <header class="dialog-head"><h2 id="delete-heading">Delete session?</h2></header>
+    <div class="dialog-fields">
+      <p id="delete-message">Delete <strong id="delete-name"></strong> and its saved Chrome profile from this PC?</p>
+      <p class="form-status error" id="delete-status" role="status" hidden></p>
+    </div>
+    <footer class="card-footer">
+      <button class="button secondary" id="delete-cancel" type="button" autofocus>Cancel</button>
+      <button class="button danger" id="delete-confirm" type="button">Delete session</button>
+    </footer>
+  </dialog>
+</body>
+</html>

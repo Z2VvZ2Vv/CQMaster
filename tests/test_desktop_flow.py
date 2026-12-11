@@ -1,0 +1,574 @@
+import asyncio
+import json
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import threading
+import time
+import unittest
+from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
+
+from cqmaster import config
+from cqmaster.ai_queue import AIQueue
+from cqmaster.model import LocalModel, ModelError
+from cqmaster.runtime import Runtime, Session
+from cqmaster.ui import Desktop
+
+
+class Fixture(BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def reply(self, body, *, cookie=None, kind="text/html; charset=utf-8"):
+        self.send_response(200)
+        if cookie:
+            self.send_header("Set-Cookie", cookie)
+        self.send_header("Content-Type", kind)
+        self.end_headers()
+        self.wfile.write(body.encode("utf-8"))
+
+    def do_GET(self):
+        parts = urlsplit(self.path)
+        path, query = parts.path, parse_qs(parts.query)
+        if path == "/v1/models":
+            self.server.models_requested.set()
+            self.server.release_models.wait(timeout=8)
+            self.reply('{"data":[{"id":"qwen-test"}]}', kind="application/json")
+        elif path == "/locked/v1/models":
+            self.send_error(401, "API key required")
+        elif path == "/sso":
+            self.send_response(302)
+            self.send_header("Location", f"http://localhost:{self.server.server_port}/sso-sign-in")
+            self.end_headers()
+        elif path == "/sso-sign-in":
+            self.reply("""<form style="position:fixed;top:24px;left:40px">
+                <label for="password">Sign in</label>
+                <input id="password" type="password" autofocus>
+                <button>Continue</button>
+                <script>
+                document.querySelector('form').onsubmit = (event) => {
+                    event.preventDefault();
+                    if (document.querySelector('#password').value === 'demo') {
+                        location.replace('http://127.0.0.1:' + location.port + '/cases');
+                    }
+                };
+                </script></form>""")
+        elif path == "/paires":
+            self.reply("""<h1>Association par clics</h1><p>Parcours de vocabulaire · 3 modules sur 10 terminés</p>
+                <style>
+                .matching {display:grid;grid-template-columns:230px 230px;gap:40px}
+                .card {cursor:pointer;border:1px solid #444;padding:10px;margin-bottom:8px}
+                [aria-selected=true] {background:#bbecff}
+                </style>
+                <div class="matching">
+                  <section><h2>Catégories</h2><div class="card" draggable="true">Fruits</div>
+                    <div class="card">Légumes</div></section>
+                  <section><h2>Possibilités</h2><div class="card">Pomme</div>
+                    <div class="card">Carotte</div></section>
+                </div>
+                <p id="matches"></p><input type="button" value="Valider">
+                <script>
+                let category, drags = 0;
+                const groups = document.querySelectorAll('section');
+                const matches = new Map(), expected = {Fruits:'Pomme', Légumes:'Carotte'};
+                groups[0].addEventListener('dragstart', e => { drags++; e.dataTransfer.setData('text/plain', 'category'); });
+                groups[0].addEventListener('click', e => {
+                    if (!e.target.matches('.card')) return;
+                    groups[0].querySelectorAll('[aria-selected]').forEach(x => x.removeAttribute('aria-selected'));
+                    category = e.target.textContent;
+                    e.target.setAttribute('aria-selected', 'true');
+                    groups[1].innerHTML = groups[1].innerHTML;
+                });
+                groups[1].addEventListener('click', e => {
+                    if (!category || !e.target.matches('.card')) return;
+                    matches.set(category, e.target.textContent);
+                    document.querySelector('#matches').textContent = Array.from(matches, ([a,b]) => a + ' → ' + b).join(' · ');
+                });
+                document.querySelector('input').onclick = () => {
+                    const correct = Object.entries(expected).every(([a,b]) => matches.get(a) === b);
+                    document.body.innerHTML = '<h1>' + (correct ? 'Toutes les associations sont confirmées'
+                        : 'Association incorrecte') + '</h1><p>Gestes de glissement exécutés : ' + drags + '</p>';
+                };
+                </script>""")
+        elif path == "/cases":
+            self.reply("""<textarea readonly>Quel nombre est pair ?</textarea>
+                <input type="checkbox" id="answer" style="position:absolute;opacity:0;pointer-events:none">
+                <label for="answer">Deux</label>
+                <input type="button" value="Valider">
+                <input type="text" readonly hidden id="score">
+                <script>
+                const answer = document.querySelector('#answer'), score = document.querySelector('#score');
+                let trusted = false, first = true;
+                answer.addEventListener('click', event => {
+                    if (first) { first = false; event.preventDefault(); }
+                    else trusted = event.isTrusted;
+                });
+                document.querySelector('input[type=button]').addEventListener('click', () => {
+                    score.value = trusted && answer.checked ? 'Score final : 1/1' : 'Score final : 0/1';
+                    score.hidden = false;
+                });
+                </script>""")
+        elif path == "/gestes":
+            self.reply("""<h1>Association visuelle</h1>
+                <div style="display:flex;gap:12px">
+                  <div draggable="true" style="background:orange;padding:12px">Carte Atlas</div>
+                  <div data-drop-target style="background:#ddd;padding:12px">Zone Atlas</div>
+                  <div data-drop-target style="background:#ddd;padding:12px">Zone inactive</div>
+                </div>
+                <canvas width="520" height="180" style="position:absolute;top:125px;left:15px"></canvas>
+                <button style="position:absolute;top:330px;left:15px">Vérifier l’association</button>
+                <script>
+                const card = document.querySelector('[draggable]');
+                const zone = document.querySelector('[data-drop-target]');
+                card.addEventListener('dragstart', e => e.dataTransfer.setData('text/plain', 'Atlas'));
+                zone.addEventListener('dragover', e => e.preventDefault());
+                zone.addEventListener('drop', e => { e.preventDefault(); zone.textContent = 'Atlas déposé'; });
+                const canvas = document.querySelector('canvas'), ctx = canvas.getContext('2d');
+                let held = false, placed = false;
+                function paint() {
+                  ctx.fillStyle = '#fff'; ctx.fillRect(0,0,520,180);
+                  ctx.fillStyle = '#00266d'; ctx.fillRect(345,35,135,105);
+                  ctx.fillStyle = '#ff8010'; ctx.fillRect(placed ? 355 : 35,45,95,85);
+                }
+                paint();
+                canvas.addEventListener('pointerdown', e => { held = e.offsetX < 140; });
+                canvas.addEventListener('pointerup', e => {
+                    if (held && e.offsetX > 345) { placed = true; paint(); }
+                    held = false;
+                });
+                document.querySelector('button').onclick = () => {
+                  document.body.innerHTML = placed && zone.textContent === 'Atlas déposé'
+                    ? '<h1>Associations validées</h1>' : '<h1>Placement incorrect</h1>';
+                };
+                </script>""")
+        elif path == "/tour":
+            self.reply("""<h1>Question ancienne</h1><button onclick="document.body.innerText='Action périmée exécutée'">Ancienne réponse</button>
+                <script>
+                const poll = setInterval(async () => {
+                  if (await (await fetch('/etat', {cache:'no-store'})).text() === 'nouvelle') {
+                    clearInterval(poll);
+                    document.querySelector('h1').textContent = 'Nouvelle question';
+                    const button = document.querySelector('button');
+                    button.textContent = 'Bonne réponse';
+                    button.onclick = () => { document.body.innerText = 'Nouvelle réponse validée'; };
+                  }
+                }, 70);
+                </script>""")
+        elif path == "/etat":
+            self.reply("nouvelle" if self.server.change_question.is_set() else "ancienne", kind="text/plain")
+        elif path in {"/a", "/b", "/connexion"}:
+            account = path[1:]
+            self.reply(f'<h1>Quiz {account}</h1><a href="/quiz?compte={account}">Ouvrir le QCM</a>',
+                       cookie=f"quiz_account={account}; HttpOnly; Path=/")
+        elif path == "/quiz":
+            account = query["compte"][0]
+            if self.headers.get("Cookie") != f"quiz_account={account}":
+                self.reply("<h1>Mauvais profil</h1>")
+                return
+            self.reply(f'<h1>Question radio</h1><form action="/module"><fieldset><legend>Combien font 2 + 2 ?</legend>'
+                       f'<input type="hidden" name="compte" value="{account}">'
+                       '<label><input type="radio" name="reponse" value="4" required> Quatre</label>'
+                       '<label><input type="radio" name="reponse" value="3"> Trois</label>'
+                       '<button>Valider la réponse</button></fieldset></form>')
+        elif path == "/module" and query.get("reponse") == ["4"]:
+            account = query["compte"][0]
+            if account == "b":
+                self.reply("<h1>QCM terminé · 100 %</h1>")
+            else:
+                self.reply(f'<h1>Module suivant</h1><iframe src="/liste?compte={account}" title="Second QCM"></iframe>')
+        elif path == "/liste":
+            self.reply('<form action="/bilan"><h1>Question avec liste</h1>'
+                       '<label>La Terre tourne autour de<select name="astre">'
+                       '<option value="">Choisir</option><option value="soleil">Soleil</option>'
+                       '<option value="lune">Lune</option></select></label>'
+                       '<button>Valider le module</button></form>')
+        elif path == "/bilan" and query.get("astre") == ["soleil"]:
+            self.reply("<h1>Parcours terminé · 2 modules validés</h1>")
+        else:
+            self.reply("<h1>Réponse incorrecte</h1>")
+
+    def do_POST(self):
+        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        content = request["messages"][-1]["content"]
+        if not isinstance(content, list) or not content[1]["image_url"]["url"].startswith("data:image/jpeg;base64,/9j/"):
+            self.send_error(422, "Capture JPEG requise")
+            return
+        self.server.vision_seen.set()
+        content = content[0]["text"]
+        data = json.loads(content.split("\nYour previous action", 1)[0])
+        text = " ".join(zone["text"] for zone in data["areas"])
+        controls = [control for zone in data["areas"] for control in zone["controls"]]
+
+        def find(prefix):
+            return next(control for control in controls if control["label"].startswith(prefix))
+
+        def click(label):
+            return {"action": "click", "target": find(label)["id"]}
+
+        if "Toutes les associations sont confirmées" in text:
+            self.server.match_result = text
+            action = {"action": "done", "evidence": "Toutes les associations sont confirmées"}
+        elif "Association par clics" in text:
+            self.server.match_requests.append((data, request.get("chat_template_kwargs")))
+            attempt = len(self.server.match_requests)
+            if attempt == 1:
+                action = {"action": "drag", "source": find("Fruits")["id"], "destination": find("Pomme")["id"],
+                          "progress": {"percent": 100, "basis": "Un résultat encore absent."}}
+            elif attempt == 2:
+                action = {"action": "drag", "source": {"x": 85, "y": 155}, "destination": {"x": 290, "y": 155}}
+            elif attempt <= 5:
+                action = {"action": "blocked", "note": "The drag has no effect."}
+            elif "Fruits → Pomme" not in text:
+                action = {"action": "drag", "source": find("Fruits")["id"], "destination": find("Pomme")["id"],
+                          "progress": {"percent": 30, "basis": "3 modules sur 10 terminés"}}
+            elif "Légumes → Carotte" not in text:
+                action = {"action": "pair", "source": find("Légumes")["id"], "destination": find("Carotte")["id"]}
+            else:
+                action = click("Valider")
+        elif "Score final : 1/1" in text:
+            action = {"action": "done", "evidence": "Score final : 1/1"}
+        elif "Quel nombre est pair ?" in text:
+            action = click("Valider") if find("Deux").get("state") else click("Deux")
+        elif "Association visuelle" in text:
+            if "Atlas déposé" not in text:
+                target = ("Zone Atlas" if "no visible change" in content else "Zone inactive")
+                action = {"action": "drag", "source": find("Carte Atlas")["id"], "destination": find(target)["id"]}
+            elif sum(row.get("action") == "drag" and bool(row.get("observedResult"))
+                     for row in data["recentHistory"]) == 2:
+                action = click("Vérifier l’association")
+            else:
+                action = {"action": "drag", "source": {"x": 74, "y": 260},
+                          "destination": {"x": 320, "y": 264}}
+        elif "Question ancienne" in text:
+            self.server.change_question.set()
+            time.sleep(0.65)
+            action = click("Ancienne réponse")
+        elif "Nouvelle question" in text:
+            action = click("Bonne réponse")
+        elif "Associations validées" in text or "Nouvelle réponse validée" in text:
+            action = {"action": "done", "evidence": text.strip()}
+        elif "Ouvrir le QCM" in text:
+            if self.server.barrier and ("Quiz b" in text or "Quiz a" in text):
+                self.server.barrier.wait(timeout=15)
+            action = click("Ouvrir le QCM")
+        elif "Question radio" in text:
+            action = click("Valider la réponse") if find("Quatre").get("state") else click("Quatre")
+        elif "Question avec liste" in text:
+            select = next(control for control in controls if control["kind"] == "select")
+            action = click("Valider le module") if select["options"][1]["selected"] else {
+                "action": "choose", "target": select["id"], "option": 1}
+        elif "QCM terminé" in text or "Parcours terminé" in text:
+            if self.server.invalid_evidence and not self.server.invalid_evidence_checked:
+                self.server.invalid_evidence_checked = True
+                action = {"action": "done", "evidence": "Réussite imaginaire"}
+            else:
+                action = {"action": "done", "evidence": text.strip().split("\n")[-1]}
+                if "Parcours terminé" in text:
+                    action["evidence"] = "Parcours terminé · 2 modules validés"
+        else:
+            action = {"action": "blocked", "note": text}
+        self.reply(json.dumps({"choices": [{"message": {"content": json.dumps(action)}}]}),
+                   kind="application/json")
+
+
+class SessionDeletion(unittest.TestCase):
+    def test_deletion_removes_only_the_stopped_session_and_its_profile(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with patch.object(config, "DATA_DIR", root), patch("cqmaster.ui.DATA_DIR", root):
+                first = config.Mission("Atlas", "https://example.com")
+                second = config.Mission("Boreal", "https://example.com")
+                config.save_config(config.Settings(), [first, second])
+                profile = root / "profils" / first.id
+                other = root / "profils" / second.id
+                for directory in (profile, other):
+                    directory.mkdir(parents=True)
+                    (directory / "Preferences").write_text("{}", encoding="utf-8")
+                desktop = Desktop()
+                try:
+                    desktop._event(first.id, "state", "running")
+                    self.assertIn("error", desktop.delete_mission(first.id))
+                    self.assertTrue(profile.exists())
+                    desktop._event(first.id, "state", "stopped")
+                    with patch("cqmaster.ui.save_config", side_effect=OSError), self.assertLogs(level="ERROR"):
+                        self.assertIn("error", desktop.delete_mission(first.id))
+                    self.assertTrue(profile.exists())
+                    self.assertEqual(desktop.delete_mission(first.id), {})
+                    self.assertFalse(profile.exists())
+                    self.assertTrue((other / "Preferences").is_file())
+                    self.assertEqual([mission.id for mission in config.load_config()[1]], [second.id])
+                    self.assertEqual([row["id"] for row in desktop.state(second.id, -1)["sessions"]], [second.id])
+                    self.assertIn("error", desktop.save_mission({"id": first.id}))
+                finally:
+                    desktop._close()
+                    desktop._runtime.thread.join(3)
+                    desktop._runtime.loop.close()
+
+
+class DesktopFlow(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.addCleanup(patch.stopall)
+        patch.object(config, "DATA_DIR", Path(tmp.name)).start()
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Fixture)
+        self.server.vision_seen = threading.Event()
+        self.server.barrier = None
+        self.server.invalid_evidence = False
+        self.server.invalid_evidence_checked = False
+        self.server.match_requests = []
+        self.server.match_result = ""
+        self.server.change_question = threading.Event()
+        self.server.models_requested = threading.Event()
+        self.server.release_models = threading.Event()
+        self.server.release_models.set()
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.address = f"http://127.0.0.1:{self.server.server_port}"
+        self.settings = config.Settings(api=self.address, model="qwen-test")
+
+    async def asyncTearDown(self):
+        await asyncio.to_thread(self.server.shutdown)
+        self.server.server_close()
+
+    async def test_parallel_profiles_modes_and_evidence(self):
+        self.server.barrier = threading.Barrier(2)
+        self.server.invalid_evidence = True
+        async with LocalModel(self.settings) as model:
+            self.assertEqual(await model.list_models(), ["qwen-test"])
+        reports = {"a": [], "b": []}
+        a = Session(config.Mission("Atlas", self.address + "/a", max_steps=16),
+                    lambda _, kind, value: reports["a"].append((kind, value)))
+        b = Session(config.Mission("Boreal", self.address + "/b", mode="auto", max_steps=12),
+                    lambda _, kind, value: reports["b"].append((kind, value)))
+        await asyncio.wait_for(asyncio.gather(a.run(self.settings, False), b.run(self.settings, False)), 60)
+        for report in reports.values():
+            self.assertEqual(report[-1], ("state", "done"),
+                             [entry for entry in report if entry[0] != "preview"])
+            self.assertTrue(any(kind == "preview" and image and image.startswith(b"\xff\xd8")
+                                for kind, image in report))
+        self.assertTrue(self.server.vision_seen.is_set())
+        self.assertTrue(self.server.invalid_evidence_checked)
+        self.assertEqual(a.cookies[0]["value"], "a")
+        self.assertEqual(b.cookies[0]["value"], "b")
+
+    async def test_native_and_visual_drag_with_feedback(self):
+        events = []
+        job = config.Mission("Gestes", self.address + "/gestes", max_steps=2)
+        session = Session(job, lambda _, kind, value: events.append((kind, value)))
+        await asyncio.wait_for(session.run(self.settings, False), 75)
+        report = [entry for entry in events if entry[0] != "preview"]
+        self.assertEqual(report[-1], ("state", "done"), report)
+        self.assertIn(("step", (5, 2)), report, report)
+        self.assertEqual(report.count(("log", "Drag and drop · visible change verified.")), 2, report)
+        self.assertTrue(any("no visible change" in msg for kind, msg in report if kind == "warning"))
+
+    async def test_matching_recovers_from_drag_and_reports_goal_progress(self):
+        events = []
+        job = config.Mission("Vocabulaire", self.address + "/paires")
+        settings = config.Settings(api=self.address, model="Qwen4-35B-test")
+        session = Session(job, lambda _, kind, value: events.append((kind, value)))
+        await asyncio.wait_for(session.run(settings, False), 65)
+        report = [entry for entry in events if entry[0] != "preview"]
+        self.assertEqual(report[-1], ("state", "done"), report)
+        self.assertIn("Gestes de glissement exécutés : 1", self.server.match_result)
+        self.assertEqual(report.count(("log", "Pair selection · visible change verified.")), 2)
+        self.assertEqual([value["percent"] for kind, value in report if kind == "progress"], [30, 100])
+        self.assertTrue(all(kwargs == {"enable_thinking": True, "reasoning_effort": "xhigh"}
+                            for _, kwargs in self.server.match_requests))
+        recovered, _ = self.server.match_requests[1]
+        self.assertIn("Drag had no effect", recovered["recovery"]["try"])
+        self.assertIn("category", [item.get("matchSide") for item in recovered["areas"][0]["controls"]])
+
+    async def test_checkbox_accepts_trusted_click_on_label_and_reads_final_score(self):
+        events = []
+        job = config.Mission("Cases", self.address + "/cases", mode="auto", max_steps=8)
+        session = Session(job, lambda _, kind, value: events.append((kind, value)))
+        await asyncio.wait_for(session.run(self.settings, False), 45)
+        report = [entry for entry in events if entry[0] != "preview"]
+        self.assertEqual(report[-1], ("state", "done"), report)
+        self.assertTrue(any("choice did not change" in msg for kind, msg in report if kind == "warning"), report)
+        self.assertIn(("note", "Goal verified · Score final : 1/1"), report)
+
+    async def test_auto_still_stops_at_its_step_limit(self):
+        events = []
+        job = config.Mission("Auto cap", self.address + "/a", mode="auto", max_steps=1)
+        session = Session(job, lambda _, kind, value: events.append((kind, value)))
+        await asyncio.wait_for(session.run(self.settings, False), 45)
+        report = [entry for entry in events if entry[0] != "preview"]
+        self.assertEqual(report[-1], ("state", "blocked"), report)
+        self.assertIn(("error", "Step limit reached. The session can resume from its last screen."), report)
+        self.assertEqual([value for kind, value in report if kind == "step"], [(1, 1)])
+
+    async def test_same_url_question_is_reread_before_click(self):
+        events = []
+        job = config.Mission("Questions dynamiques", self.address + "/tour", max_steps=7)
+        session = Session(job, lambda _, kind, value: events.append((kind, value)))
+        await asyncio.wait_for(session.run(self.settings, False), 45)
+        report = [entry for entry in events if entry[0] != "preview"]
+        self.assertEqual(report[-1], ("state", "done"), report)
+        self.assertTrue(any("changed during analysis" in msg for kind, msg in report if kind == "warning"))
+
+    async def test_ai_queue_records_waiting_cancellation_and_http_status(self):
+        snapshots = []
+        logs = []
+        queue = AIQueue(1, snapshots.append)
+        self.server.release_models.clear()
+
+        async def discover(owner, *, locked=False):
+            settings = config.Settings(api=self.address + "/locked/v1") if locked else self.settings
+            async with LocalModel(settings, queue=queue, owner=owner, log=lambda *row: logs.append((owner, *row))) as model:
+                return await model.list_models()
+
+        first = asyncio.create_task(discover("Atlas"))
+        second = None
+        try:
+            self.assertTrue(await asyncio.to_thread(self.server.models_requested.wait, 4))
+            second = asyncio.create_task(discover("Boreal"))
+            async with asyncio.timeout(4):
+                while not snapshots[-1]["waiting"]:
+                    await asyncio.sleep(.01)
+            self.assertEqual([row["owner"] for row in snapshots[-1]["active"]], ["Atlas"])
+            self.assertEqual([row["owner"] for row in snapshots[-1]["waiting"]], ["Boreal"])
+            second.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await second
+            self.assertEqual(snapshots[-1]["waiting"], [])
+            self.server.release_models.set()
+            self.assertEqual(await first, ["qwen-test"])
+            with self.assertRaisesRegex(ModelError, "rejected access"):
+                await discover("Settings", locked=True)
+            self.assertEqual(snapshots[-1]["active"], [])
+            self.assertIn(("Boreal", "info", "Model discovery canceled before sending"), logs)
+            self.assertTrue(any(owner == "Atlas" and "HTTP 200" in msg for owner, _, msg in logs))
+            self.assertTrue(any(owner == "Settings" and "HTTP 401" in msg for owner, _, msg in logs))
+        finally:
+            self.server.release_models.set()
+            await asyncio.gather(*(task for task in (first, second) if task is not None), return_exceptions=True)
+
+    async def test_manual_login_handoff(self):
+        mission = config.Mission("Session avec connexion", self.address + "/connexion", max_steps=12)
+        report = []
+        session = Session(mission, lambda _, kind, value: report.append((kind, value)))
+        session.lock = asyncio.Event()
+        task = asyncio.create_task(session.run(self.settings, True))
+        try:
+            async with asyncio.timeout(35):
+                while ("state", "login") not in report and not task.done():
+                    await asyncio.sleep(0.1)
+                self.assertIn(("state", "login"), report, report)
+                await asyncio.sleep(1)
+                session.lock.set()
+                await task
+            self.assertEqual(report[-1], ("state", "done"),
+                             [entry for entry in report if entry[0] != "preview"])
+            self.assertEqual(session.cookies[0]["value"], "connexion")
+        finally:
+            if not task.done():
+                task.cancel()
+                await task
+
+    async def test_redirect_allows_sign_in_inside_same_chrome_session(self):
+        report = []
+        job = config.Mission("Sign-in", self.address + "/sso", mode="auto", max_steps=8)
+        session = Session(job, lambda _, kind, value: report.append((kind, value)))
+        task = asyncio.create_task(session.run(self.settings, False))
+        try:
+            async with asyncio.timeout(35):
+                while session.manual_frame is None and not task.done():
+                    await asyncio.sleep(.05)
+                self.assertEqual(session.manual_mode, "login")
+                self.assertFalse(self.server.vision_seen.is_set())
+                original_context = session.context
+                page, _, token = session.manual_frame
+                self.assertIn("localhost", page.url)
+                session.lock.set()
+                while not any(kind == "intervention" and "allowed course" in (value or "") for kind, value in report):
+                    await asyncio.sleep(.05)
+                self.assertFalse(self.server.vision_seen.is_set())
+                location = await page.command("Runtime.evaluate", {
+                    "expression": "(() => { const r = document.querySelector('#password').getBoundingClientRect(); "
+                                  "return [(r.x + r.width / 2) / innerWidth, (r.y + r.height / 2) / innerHeight]; })()",
+                    "returnByValue": True,
+                })
+                x, y = location["result"]["value"]
+                self.assertEqual(await session.interact(token, {"type": "click", "x": x, "y": y}), {})
+                for char in "demo":
+                    self.assertEqual(await session.interact(token, {
+                        "type": "key", "key": char, "code": f"Key{char.upper()}", "modifiers": 0,
+                    }), {})
+                entered = await page.command("Runtime.evaluate", {
+                    "expression": "document.getElementById('password').value.length", "returnByValue": True,
+                })
+                self.assertEqual(entered["result"]["value"], 4)
+                self.assertEqual(await session.interact(token, {
+                    "type": "key", "key": "Enter", "code": "Enter", "modifiers": 0,
+                }), {})
+                while session.manual_frame[0].url != self.address + "/cases":
+                    await asyncio.sleep(.05)
+                self.assertIs(session.context, original_context)
+                self.assertIn("error", await session.interact(token, {"type": "reload"}))
+                session.lock.set()
+                await task
+            self.assertEqual(report[-1], ("state", "done"))
+            self.assertIn(("note", "Goal verified · Score final : 1/1"), report)
+        finally:
+            if not task.done():
+                task.cancel()
+                await task
+
+    async def test_validation_delay_can_be_interrupted_by_manual_control(self):
+        countdowns = []
+        report = []
+        job = config.Mission("Delay", self.address + "/cases", mode="auto", max_steps=8, answer_delay=1)
+
+        def emit(_, kind, value):
+            report.append((kind, value))
+            if kind == "countdown" and value:
+                countdowns.append(time.monotonic())
+
+        session = Session(job, emit)
+        task = asyncio.create_task(session.run(self.settings, False))
+        try:
+            async with asyncio.timeout(35):
+                while not countdowns and not task.done():
+                    await asyncio.sleep(.05)
+                self.assertTrue(countdowns)
+                session.set_manual("paused", "Checking the pending answer")
+                await asyncio.sleep(1.2)
+                page = (await session.active_page(session.context))[0]
+                score = await page.command("Runtime.evaluate", {
+                    "expression": "document.getElementById('score').hidden", "returnByValue": True,
+                })
+                self.assertTrue(score["result"]["value"])
+                session.set_manual(None)
+                await task
+            self.assertEqual(report[-1], ("state", "done"))
+            self.assertEqual(len(countdowns), 2)
+            self.assertGreaterEqual(time.monotonic() - countdowns[-1], 1)
+        finally:
+            if not task.done():
+                task.cancel()
+                await task
+
+    async def test_runtime_cancels_running_model(self):
+        reports = []
+        runtime = Runtime(lambda _, kind, value: reports.append((kind, value)))
+        jobs = config.Mission("Arrêt", self.address + "/a")
+        try:
+            runtime.start(jobs, self.settings)
+            async with asyncio.timeout(30):
+                while ("state", "running") not in reports:
+                    await asyncio.sleep(0.1)
+                runtime.control(jobs.id, "pause")
+                while ("state", "paused") not in reports:
+                    await asyncio.sleep(0.1)
+                runtime.control(jobs.id, "stop")
+                while ("state", "stopped") not in reports:
+                    await asyncio.sleep(0.1)
+        finally:
+            await asyncio.wrap_future(runtime.shutdown())
+            runtime.dispatch(runtime.loop.stop)
+            runtime.thread.join(3)
+            runtime.loop.close()

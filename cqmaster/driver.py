@@ -1,0 +1,376 @@
+import asyncio
+from contextlib import suppress
+from io import BytesIO
+import json
+from pathlib import Path
+import re
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+from PIL import Image, ImageChops
+
+from .chrome import BrowserError, VIEWPORT
+from .model import InvalidAction
+
+
+SNAPSHOT = Path(__file__).with_name("observe.js").read_text(encoding="utf-8")
+
+
+class NeedUser(Exception):
+    pass
+
+
+class BrowserIntervention(NeedUser):
+    pass
+
+
+class NoVisibleEffect(InvalidAction):
+    pass
+
+
+SUBMIT_LABEL = re.compile(
+    r"^(?:valider|soumettre|envoyer|confirmer|submit|confirm|check|vérifier|terminer|finish|send)"
+    r"(?:\s|$|[.!?])", re.IGNORECASE,
+)
+
+
+def readable_url(url):
+    parts = urlsplit(url)
+    return parts._replace(query="", fragment="").geturl()
+
+
+def clean_text(text):
+    return re.sub(r"\s+", " ", text).strip().casefold()
+
+
+def picture_changed(before, after):
+    if not before or not after:
+        return False
+    with Image.open(BytesIO(before)) as first, Image.open(BytesIO(after)) as second:
+        size = (320, 200)
+        change = ImageChops.difference(first.convert("RGB").resize(size), second.convert("RGB").resize(size))
+        red, green, blue = change.split()
+        return sum(ImageChops.lighter(ImageChops.lighter(red, green), blue).histogram()[22:]) >= 150
+
+
+class Observation:
+    def __init__(self, tab, mission):
+        self.tab = tab
+        self.mission = mission
+        self.frames = {}
+        self.readings = {}
+        self.targets = {}
+        self.group = uuid4().hex
+
+    def allowed_frames(self, frames):
+        return [frame for frame in frames.values() if self.mission.allows(frame.url)][:8]
+
+    @staticmethod
+    def expression(frame, expression):
+        return f"location.href === {json.dumps(frame.url)} ? ({expression}) : null"
+
+    async def read(self):
+        self.frames = await self.tab.frames()
+        if not self.frames or next(iter(self.frames.values())).url != self.tab.url:
+            raise InvalidAction("The page is still loading.")
+        areas = []
+        for frame in self.allowed_frames(self.frames):
+            world = await frame.world()
+            root = await frame.evaluate(self.expression(frame, f"({SNAPSHOT})()"), world, group=self.group)
+            if not root:
+                raise InvalidAction("The displayed area changed. Read the quiz again.")
+            data = await frame.call(root, "function () { return this.data; }")
+            self.readings[frame] = world, root, data
+            if data["auth"]:
+                raise BrowserIntervention("Complete the sign-in or verification in the Chrome panel.")
+            controls = []
+            for index, control in enumerate(data["controls"]):
+                address = control["href"]
+                if address and not self.mission.allows(address):
+                    continue
+                number = len(self.targets) + 1
+                self.targets[number] = frame, root, index, control
+                controls.append({"id": number, **{key: value for key, value in control.items() if key != "href"}})
+            areas.append({"page": readable_url(frame.url), "title": data["title"], "scroll": data["scroll"],
+                          "text": data["text"], "controls": controls})
+            if data["matching"]:
+                areas[-1]["interaction"] = "category and possibility"
+            if data["progress"]:
+                areas[-1]["progressIndicators"] = data["progress"]
+        if not areas:
+            raise InvalidAction("The page is still loading.")
+        return areas
+
+    async def close(self):
+        for session in {frame.session for frame in self.frames.values()}:
+            with suppress(BrowserError):
+                await self.tab.chrome.command("Runtime.releaseObjectGroup", {"objectGroup": self.group}, session)
+
+    def has_evidence(self, evidence):
+        return isinstance(evidence, str) and 4 <= len(evidence.strip()) <= 240 and any(
+            clean_text(evidence) in clean_text(data["text"]) for _, _, data in self.readings.values()
+        )
+
+    @staticmethod
+    def page_content(data):
+        question = re.sub(r"\b\d{1,2}:\d{2}(?::\d{2})?\b", "<time>", clean_text(data["text"]))
+        return data["auth"], data["title"], question, data["scroll"], data["controls"]
+
+    async def changed(self):
+        current_frames = await self.tab.frames()
+        if self.allowed_frames(current_frames) != list(self.readings):
+            return True
+        for frame, (world, _, data) in self.readings.items():
+            current = await frame.evaluate(self.expression(frame, f"({SNAPSHOT})().data"), world)
+            if not current or self.page_content(data) != self.page_content(current):
+                return True
+        return False
+
+    async def verify_effect(self, before, message):
+        for delay in (0.25, 0.45, 0.65):
+            await asyncio.sleep(delay)
+            if await self.changed() or picture_changed(before, await self.tab.screenshot()):
+                return
+        raise NoVisibleEffect(message)
+
+    def matching_ids(self, action):
+        source, destination = action.get("source"), action.get("destination")
+        if any(type(number) is not int or number not in self.targets for number in (source, destination)):
+            return None
+        left, right = self.targets[source], self.targets[destination]
+        if left[0] != right[0] or not (left[-1]["visible"] and right[-1]["visible"]):
+            return None
+        sides = (left[-1].get("matchSide"), right[-1].get("matchSide"))
+        if sides == ("category", "possibility"):
+            return source, destination
+        if sides == ("possibility", "category"):
+            return destination, source
+        return None
+
+    def native_drag(self, action):
+        source = action.get("source")
+        target = self.targets.get(source) if type(source) is int else None
+        return bool(target and target[-1].get("draggable"))
+
+    def matching_target(self, action):
+        number = action.get("target")
+        target = self.targets.get(number) if type(number) is int else None
+        return bool(target and target[-1].get("matchSide"))
+
+    def submits_answer(self, action):
+        if action["action"] not in {"click", "point"}:
+            return False
+        if action.get("submit") is True:
+            return True
+        target = self.targets.get(action.get("target")) if type(action.get("target")) is int else None
+        if target is None:
+            return False
+        control = target[-1]
+        return bool(control.get("submit") or
+                    (control["kind"] in {"button", "a", "link"} and SUBMIT_LABEL.match(control["label"])))
+
+    async def act(self, action, can_continue=None):
+        kind = action["action"]
+        if kind == "wait":
+            await asyncio.sleep(0.8)
+        elif kind == "back":
+            await self.tab.back()
+        elif kind == "point":
+            await self.tab.click(*await self.position(action))
+        elif kind == "drag":
+            await self.drag(action.get("source"), action.get("destination"))
+        elif kind == "pair":
+            await self.pair(action, can_continue)
+        elif kind == "scroll" and "target" not in action:
+            point = (VIEWPORT["width"] / 2, VIEWPORT["height"] / 2)
+            await self.scroll(*point, self.scroll_distance(action))
+        else:
+            target = self.get_target(action.get("target"))
+            if kind == "choose":
+                await self.choose(target, action.get("option"))
+                return
+            if kind == "scroll":
+                point = await self.control_point(target, scroll=True)
+                await self.scroll(*point, self.scroll_distance(action))
+                return
+            point = await self.control_point(target, scroll=True)
+            await self.tab.click(*point)
+            await self.verify_selection(target)
+
+    async def pair(self, action, can_continue):
+        source, destination = self.matching_ids(action) or (action.get("source"), action.get("destination"))
+        start, end = self.get_target(source), self.get_target(destination)
+        if (source == destination or start[0] != end[0] or
+                any(not target[-1]["visible"] or target[-1]["href"] or target[-1].get("submit")
+                    for target in (start, end))):
+            raise InvalidAction("Use two distinct visible choices in the same quiz area for a pair.")
+        if start[-1].get("matchSide") == "possibility" or end[-1].get("matchSide") == "category":
+            raise InvalidAction("Select a category first, then its possibility.")
+        tab_ids = {tab.target for tab in await self.tab.chrome.tabs()}
+        await self.tab.click(*await self.control_point(start))
+        await self.tab.mouse("mouseMoved", 0, 0)
+        await asyncio.sleep(0.2)
+        if can_continue and not can_continue():
+            return
+        refreshed = Observation(self.tab, self.mission)
+        try:
+            await refreshed.read()
+            label, side = end[-1]["label"], end[-1].get("matchSide")
+            candidates = [target for target in refreshed.targets.values()
+                          if target[0] == end[0] and target[-1]["label"] == label
+                          and target[-1].get("matchSide") == side and target[-1]["visible"]
+                          and not target[-1]["href"] and not target[-1].get("submit")]
+            if len(candidates) != 1 or tab_ids != {tab.target for tab in await self.tab.chrome.tabs()}:
+                raise InvalidAction("The category was clicked. Re-read the current page before choosing its possibility.")
+            image = await self.tab.screenshot()
+            if not image or await refreshed.changed():
+                raise InvalidAction("The category was clicked. Inspect the new screen before choosing its possibility.")
+            if can_continue and not can_continue():
+                return
+            await self.tab.click(*await refreshed.control_point(candidates[0]))
+            await self.tab.mouse("mouseMoved", 0, 0)
+            await refreshed.verify_effect(image, "The two clicks produced no visible pairing. Inspect the selected category and try another method.")
+        finally:
+            await refreshed.close()
+
+    def get_target(self, number):
+        if type(number) is not int or number not in self.targets:
+            raise InvalidAction("Use a control ID from the current observation.")
+        return self.targets[number]
+
+    async def choose(self, target, option):
+        frame, root, index, control = target
+        if "options" not in control:
+            raise InvalidAction("Use click with the answer's own control ID. Choose only works on controls with an options list.")
+        options = {row["index"]: row["label"] for row in control.get("options", []) if not row["disabled"]}
+        if type(option) is not int or option not in options:
+            raise InvalidAction("Choose an option index offered by this list.")
+        changed = await frame.call(root, r"""function (index, option, label) {
+            const el = this.elements[index].control;
+            const choice = el.options?.[option];
+            if (!el.isConnected || el.matches(':disabled,[aria-disabled=true]') || !choice ||
+                choice.matches(':disabled') || choice.label.replace(/\s+/g, ' ').trim().slice(0, 130) !== label) {
+                return false;
+            }
+            el.selectedIndex = option;
+            el.dispatchEvent(new Event('input', {bubbles: true, composed: true}));
+            el.dispatchEvent(new Event('change', {bubbles: true}));
+            return true;
+        }""", index, option, options[option])
+        if not changed:
+            raise InvalidAction("The list options changed. Read the quiz again.")
+
+    async def verify_selection(self, target):
+        frame, root, index, control = target
+        kind, state = control["kind"], control.get("state")
+        if kind not in {"checkbox", "radio", "switch", "menuitemcheckbox", "menuitemradio"} or state is None:
+            return
+        if kind in {"radio", "menuitemradio"} and state in (True, "true"):
+            return
+        for delay in (0, 0.15, 0.30):
+            await asyncio.sleep(delay)
+            with suppress(BrowserError):
+                updated = await frame.call(root, """function (index) {
+                    const el = this.elements[index].control;
+                    if (!el.isConnected) return null;
+                    return el.matches('input[type=checkbox],input[type=radio]') ? el.checked :
+                        el.getAttribute('aria-checked');
+                }""", index)
+                if updated != state:
+                    return
+        if (await self.tab.frames()).get(frame.id) == frame:
+            raise InvalidAction("The choice did not change after clicking. The site may have rejected the click.")
+
+    @staticmethod
+    def scroll_distance(action):
+        direction = action.get("direction")
+        if direction not in ("up", "down"):
+            raise InvalidAction("The scroll direction must be 'up' or 'down'.")
+        return 560 if direction == "down" else -560
+
+    async def scroll(self, x, y, distance):
+        await self.hit_frame(x, y)
+        await self.tab.mouse("mouseWheel", x, y, deltaX=0, deltaY=distance)
+
+    async def position(self, target):
+        if isinstance(target, dict):
+            x, y = target.get("x"), target.get("y")
+            if any(type(n) is not int or not 0 <= n < 1000 for n in (x, y)):
+                raise InvalidAction("Use coordinates between 0 and 999.")
+            point = x * VIEWPORT["width"] / 1000, y * VIEWPORT["height"] / 1000
+            await self.hit_frame(*point)
+            return point
+        return await self.control_point(self.get_target(target))
+
+    async def control_point(self, target, *, scroll=False):
+        frame, root, index, _ = target
+        point = await frame.call(root, """function (index, scroll) {
+            const {control, active} = this.elements[index];
+            if (!control.isConnected || control.matches(':disabled,[aria-disabled=true]') ||
+                active.closest('[inert],[aria-hidden=true]')) return null;
+            for (const el of new Set([active, ...Array.from(control.labels || [])])) {
+                if (scroll) el.scrollIntoView({block: 'nearest', inline: 'nearest', behavior: 'instant'});
+                const box = el.getBoundingClientRect();
+                const [left, right] = [Math.max(0, box.left), Math.min(innerWidth, box.right)];
+                const [top, bottom] = [Math.max(0, box.top), Math.min(innerHeight, box.bottom)];
+                if (left >= right || top >= bottom) continue;
+                const [x, y] = [(left + right) / 2, (top + bottom) / 2];
+                const hit = document.elementFromPoint(x, y);
+                if (hit && el.contains(hit)) return [x, y];
+            }
+            return null;
+        }""", index, scroll)
+        if point is None:
+            raise InvalidAction("The control is hidden or covered. Use the current screenshot.")
+        x, y = point
+        current = frame
+        while current.parent:
+            parent = self.frames[current.parent]
+            owner = await parent.command("DOM.getFrameOwner", {"frameId": current.id})
+            if scroll:
+                await parent.command("DOM.scrollIntoViewIfNeeded", {"backendNodeId": owner["backendNodeId"]})
+            node = await parent.command("DOM.resolveNode", {"backendNodeId": owner["backendNodeId"],
+                                                           "objectGroup": self.group})
+            left, top = await parent.call(node["object"]["objectId"], """function () {
+                const box = this.getBoundingClientRect();
+                return [box.x + this.clientLeft, box.y + this.clientTop];
+            }""")
+            x, y = x + left, y + top
+            current = parent
+        if not (0 <= x < VIEWPORT["width"] and 0 <= y < VIEWPORT["height"]):
+            raise InvalidAction("Scroll until the control is visible.")
+        if await self.hit_frame(x, y) != frame:
+            raise InvalidAction("Another area covers the control in the screenshot.")
+        return x, y
+
+    async def hit_frame(self, x, y):
+        frame = next(iter(self.frames.values()))
+        while frame and frame in self.readings:
+            world, _, _ = self.readings[frame]
+            hit = await frame.evaluate(self.expression(frame, f"document.elementFromPoint({x}, {y})"),
+                                       world, group=self.group)
+            if not hit:
+                break
+            target = await frame.call(hit, """function () {
+                const box = this.getBoundingClientRect();
+                return {frame: this.matches('iframe, frame'), x: box.x + this.clientLeft, y: box.y + this.clientTop,
+                        blocked: Boolean(this.closest('input[type=password], object, embed')),
+                        href: this.closest('a[href]')?.href || ''};
+            }""")
+            if target["blocked"] or (target["href"] and not self.mission.allows(target["href"])):
+                break
+            if not target["frame"]:
+                return frame
+            node = await frame.command("DOM.describeNode", {"objectId": hit})
+            frame = self.frames.get(node["node"].get("frameId"))
+            x, y = x - target["x"], y - target["y"]
+        raise InvalidAction("This point is outside the permitted quiz area.")
+
+    async def drag(self, source, destination):
+        x, y = await self.position(source)
+        end_x, end_y = await self.position(destination)
+        if abs(x - end_x) + abs(y - end_y) < 8:
+            raise InvalidAction("The drag source and destination overlap.")
+        await self.tab.drag(x, y, end_x, end_y)
+        with suppress(BrowserError):
+            await self.tab.mouse("mouseMoved", 0, 0)

@@ -1,0 +1,316 @@
+import asyncio
+import base64
+from collections import defaultdict, deque
+from concurrent.futures import CancelledError, TimeoutError
+import ctypes
+from dataclasses import asdict, replace
+from datetime import datetime
+import logging
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
+import shutil
+from threading import RLock
+from time import monotonic
+from urllib.parse import urlsplit
+
+import webview
+
+from .config import DATA_DIR, GOALS, MAX_ANSWER_DELAY, REASONING_LEVELS, Mission, Settings, load_config, save_config, web_url
+from .model import ModelError
+from .runtime import Runtime
+
+
+BUSY = {"opening", "login", "running", "paused", "stopping"}
+ASSETS = Path(__file__).with_name("desktop")
+ACTIVITY = logging.getLogger("cqmaster.activity")
+ACTIVITY.setLevel(logging.INFO)
+
+
+def valid_browser_input(action):
+    if not isinstance(action, dict):
+        return False
+    command = action.get("type")
+    if command in ("home", "back", "forward", "reload"):
+        return True
+    if command == "tab":
+        return isinstance(action.get("target"), str) and len(action["target"]) <= 64
+    if command == "key":
+        return (all(isinstance(action.get(name), str) and len(action[name]) <= 32 for name in ("key", "code"))
+                and type(action.get("modifiers")) is int and 0 <= action["modifiers"] <= 15)
+    if command == "paste":
+        return isinstance(action.get("text"), str) and 0 < len(action["text"]) <= 8192
+    if command not in ("click", "drag", "wheel"):
+        return False
+    coordinates = ("x", "y", "endX", "endY") if command == "drag" else ("x", "y")
+    if not all(type(action.get(key)) in (int, float) and 0 <= action[key] < 1 for key in coordinates):
+        return False
+    return command != "wheel" or all(
+        type(action.get(key)) in (int, float) and -2000 <= action[key] <= 2000 for key in ("deltaX", "deltaY")
+    )
+
+
+class Desktop:
+    def __init__(self):
+        self._settings, self._missions = load_config()
+        self._lock = RLock()
+        self._states = defaultdict(lambda: "idle")
+        self._logs = defaultdict(lambda: deque(maxlen=150))
+        self._steps = {}
+        self._progress = {}
+        self._images = {}
+        self._phases = {}
+        self._browser = {}
+        self._countdown = {}
+        self._intervention = {}
+        self._ai_log = deque(maxlen=200)
+        self._image_id = 0
+        self._runtime = Runtime(self._event, self._settings.parallel_requests)
+
+    def _event(self, session, kind, value):
+        with self._lock:
+            if kind == "state":
+                self._states[session] = value
+            elif kind in {"log", "ai", "note", "warning", "error"}:
+                level, message = value if kind == "ai" else (kind if kind in {"warning", "error"} else "info", value)
+                area = "AI" if kind in {"ai", "note"} else "Session"
+                row = {"time": datetime.now().strftime("%H:%M:%S"), "text": message,
+                       "area": area, "level": level, "owner": session}
+                if session is not None:
+                    self._logs[session].append(row)
+                if kind == "ai":
+                    self._ai_log.append(row)
+                if kind != "note":
+                    count = {"warning": logging.WARNING, "error": logging.ERROR}
+                    ACTIVITY.log(count.get(level, logging.INFO), "[%s] [%s] %s", area, session or "Settings", message)
+            elif kind == "queue":
+                self._queue = value
+            elif kind == "step":
+                self._steps[session] = value
+            elif kind == "progress":
+                self._progress[session] = value
+            elif kind == "phase":
+                self._phases[session] = value
+            elif kind == "countdown":
+                self._countdown[session] = value
+            elif kind == "intervention":
+                self._intervention[session] = value
+            elif kind in {"preview", "browser"}:
+                if kind == "browser":
+                    value, self._browser[session] = value
+                self._image_id += 1
+                self._images[session] = (self._image_id, value)
+
+    def state(self, selected, image_id, activity=False):
+        with self._lock:
+            sessions = []
+            for mission in self._missions:
+                status = self._states[mission.id]
+                sessions.append({**asdict(mission), "state": status, "host": urlsplit(mission.url).netloc})
+            version, content = self._images.get(selected, (0, None))
+            detail = {"logs": list(self._logs.get(selected, ())), "step": self._steps.get(selected),
+                      "progress": self._progress.get(selected), "phase": self._phases.get(selected),
+                      "imageId": version, "browser": self._browser.get(selected),
+                      "submitIn": self._countdown.get(selected), "intervention": self._intervention.get(selected)}
+            values = {"api": self._settings.api, "model": self._settings.model,
+                      "hasKey": bool(self._settings.api_key), "parallelRequests": self._settings.parallel_requests,
+                      "reasoningEffort": self._settings.reasoning_effort}
+            queue = {**self._queue, "now": monotonic()}
+            if activity:
+                queue["logs"] = list(self._ai_log)
+        if version != image_id or not content:
+            detail["image"] = base64.b64encode(content).decode("ascii") if content else None
+        return {"sessions": sessions, "detail": detail, "settings": values, "goals": GOALS, "ai": queue}
+
+    def _mission(self, mission_id):
+        return next((row for row in self._missions if row.id == mission_id), None)
+
+    def _save(self, settings, missions):
+        try:
+            save_config(settings, missions)
+        except OSError:
+            logging.exception("Could not save configuration")
+            return {"error": "Could not write to the local data folder."}
+        self._settings, self._missions = settings, missions
+        return {}
+
+    def save_mission(self, data):
+        with self._lock:
+            current = self._mission(data.get("id"))
+            if data.get("id") and current is None:
+                return {"error": "This session no longer exists."}
+            if current and self._states[current.id] in BUSY:
+                return {"error": "Stop the session before editing it."}
+            try:
+                name = data["name"].strip()
+                if not 1 <= len(name) <= 80:
+                    raise ValueError("Enter a name between 1 and 80 characters.")
+                address = web_url(data["url"])
+                sites = " ".join(web_url(site) for site in data["extra_sites"].split())
+                limit = int(data.get("max_steps", current.max_steps if current else 150))
+                if not 1 <= limit <= 1000:
+                    raise ValueError("Enter a step count between 1 and 1,000.")
+                delay = int(data.get("answer_delay", current.answer_delay if current else 0))
+                if not 0 <= delay <= MAX_ANSWER_DELAY:
+                    raise ValueError(f"Choose a validation delay from 0 to {MAX_ANSWER_DELAY} seconds.")
+                mode = data["mode"]
+                goal = data["goal"].strip() or GOALS[mode]
+                if len(goal) > 2500:
+                    raise ValueError("The goal must contain at most 2,500 characters.")
+                values = {"name": name, "url": address, "mode": mode, "goal": goal,
+                          "max_steps": limit, "extra_sites": sites, "answer_delay": delay}
+                mission = replace(current, **values) if current else Mission(**values)
+            except (ValueError, KeyError, TypeError) as exc:
+                return {"error": str(exc)}
+            missions = ([mission if row.id == mission.id else row for row in self._missions]
+                        if current else [*self._missions, mission])
+            result = self._save(self._settings, missions)
+            if result:
+                return result
+            if current and mission != current:
+                self._images.pop(mission.id, None)
+                self._steps.pop(mission.id, None)
+                if (mission.mode, mission.url, mission.goal) != (current.mode, current.url, current.goal):
+                    self._progress.pop(mission.id, None)
+                self._states[mission.id] = "idle"
+            return {"id": mission.id}
+
+    def delete_mission(self, mission_id):
+        with self._lock:
+            mission = self._mission(mission_id)
+            if mission is None:
+                return {"error": "This session no longer exists."}
+            if self._states[mission.id] in BUSY:
+                return {"error": "Stop the session before deleting it."}
+            try:
+                profiles = DATA_DIR.resolve() / "profils"
+                profile = profiles / mission.id
+                if profile.resolve() != profile or profile.parent != profiles:
+                    return {"error": "The Chrome profile is outside the sessions folder."}
+            except (OSError, RuntimeError):
+                return {"error": "Could not locate the Chrome profile."}
+
+            remaining = [row for row in self._missions if row.id != mission.id]
+            result = self._save(self._settings, remaining)
+            if result:
+                return result
+            for state in (self._states, self._logs, self._steps, self._progress, self._images, self._phases,
+                          self._browser, self._countdown, self._intervention):
+                state.pop(mission.id, None)
+            self._ai_log = deque((row for row in self._ai_log if row["owner"] != mission.id),
+                                 maxlen=self._ai_log.maxlen)
+            self._runtime.forget(mission.id)
+
+        try:
+            if profile.resolve() != profile:
+                raise OSError("Profile location changed during deletion.")
+            if profile.exists():
+                shutil.rmtree(profile)
+        except (OSError, RuntimeError):
+            logging.warning("Could not remove the deleted session's Chrome profile", exc_info=True)
+            return {"warning": "Session deleted. Chrome profile cleanup failed in the local data folder."}
+        return {}
+
+    def _settings_for(self, data):
+        address = web_url(data["api"])
+        with self._lock:
+            key = data.get("key", "").strip()
+            if not key and data.get("keepKey") and address == self._settings.api:
+                key = self._settings.api_key
+            limit = data.get("parallel_requests", self._settings.parallel_requests)
+            effort = data.get("reasoning_effort", self._settings.reasoning_effort)
+        try:
+            limit = int(limit)
+        except (ValueError, TypeError):
+            limit = 0
+        if not 1 <= limit <= 8:
+            raise ValueError("Choose between 1 and 8 simultaneous AI requests.")
+        if effort not in REASONING_LEVELS:
+            raise ValueError("Choose a supported reasoning level.")
+        settings = Settings(api=address, model=data["model"].strip(), api_key=key, parallel_requests=limit,
+                            reasoning_effort=effort)
+        _ = settings.base
+        return settings
+
+    def save_settings(self, data):
+        try:
+            settings = self._settings_for(data)
+            if not settings.model:
+                raise ValueError("Enter a model ID or use Discover models.")
+        except ValueError as exc:
+            return {"error": str(exc)}
+        with self._lock:
+            result = self._save(settings, self._missions)
+            if not result:
+                self._runtime.set_parallel_requests(settings.parallel_requests)
+                result["hasKey"] = bool(settings.api_key)
+            return result
+
+    def detect_models(self, data):
+        try:
+            settings = self._settings_for(data)
+            call = asyncio.run_coroutine_threadsafe(self._runtime.discover(settings), self._runtime.loop)
+            return {"models": call.result()}
+        except CancelledError:
+            return {"error": "Model discovery was canceled."}
+        except (ValueError, ModelError) as exc:
+            return {"error": str(exc)}
+
+    def control(self, selected, command):
+        with self._lock:
+            mission = self._mission(selected)
+            if not mission:
+                return {"error": "Select a session."}
+            state = self._states[selected]
+            if command in {"start", "login"}:
+                if state in BUSY:
+                    return {}
+                self._states[selected] = "opening"
+                self._steps.pop(selected, None)
+                self._runtime.start(mission, self._settings, manual=command == "login")
+            elif command == "stop" and state in BUSY - {"stopping"}:
+                self._states[selected] = "stopping"
+                self._runtime.control(selected, command)
+            elif state == {"lock": "login", "pause": "running", "resume": "paused"}.get(command):
+                self._runtime.control(selected, command)
+        return {}
+
+    def browser_input(self, selected, token, action):
+        if not isinstance(token, str) or not valid_browser_input(action):
+            return {"error": "Invalid Chrome input."}
+        with self._lock:
+            if not self._mission(selected) or self._states[selected] not in {"paused", "login"}:
+                return {"error": "Take control of Chrome before interacting."}
+            request = self._runtime.browser_input(selected, token, action)
+        try:
+            return request.result(timeout=8)
+        except (CancelledError, TimeoutError):
+            request.cancel()
+            return {"error": "Chrome is taking too long to respond."}
+
+    def _close(self):
+        try:
+            self._runtime.shutdown().result(timeout=12)
+        except TimeoutError:
+            logging.warning("Timed out while closing Chrome.")
+        finally:
+            self._runtime.dispatch(self._runtime.loop.stop)
+
+
+def main():
+    desktop = None
+    try:
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        handler = RotatingFileHandler(DATA_DIR / "CQMaster.log", maxBytes=512_000, backupCount=2, encoding="utf-8")
+        logging.basicConfig(handlers=[handler], level=logging.WARNING,
+                            format="%(asctime)s %(levelname)s %(message)s")
+        desktop = Desktop()
+        webview.settings["OPEN_EXTERNAL_LINKS_IN_BROWSER"] = False
+        webview.create_window("CQMaster", str(ASSETS / "index.html"), js_api=desktop, width=1280, height=850,
+                              min_size=(785, 610), text_select=True, background_color="#f8f6fb")
+        webview.start(gui="edgechromium", http_server=True, icon=str(ASSETS / "CQMaster.ico"))
+    except Exception as exc:
+        logging.exception("Could not start CQMaster")
+        ctypes.windll.user32.MessageBoxW(None, f"CQMaster could not start.\n\n{exc}", "CQMaster", 0x10)
+    finally:
+        if desktop:
+            desktop._close()

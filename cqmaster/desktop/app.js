@@ -1,0 +1,616 @@
+"use strict";
+
+const $ = (id) => document.getElementById(id);
+const states = {
+  idle: "Ready", opening: "Opening Chrome", login: "Waiting for you",
+  running: "Running", paused: "Manual control", stopping: "Stopping",
+  stopped: "Stopped", done: "Completed", blocked: "Needs attention",
+};
+const activeStates = new Set(["opening", "login", "running", "paused", "stopping"]);
+const dialog = $("mission-dialog");
+const deleteDialog = $("delete-dialog");
+const missionForm = $("mission-form");
+const settingsForm = $("settings-form");
+const surface = $("chrome-surface");
+let view = "sessions";
+let selected = null;
+let editing = null;
+let hadKey = false;
+let imageId = -1;
+let sessions = [];
+let settings = {};
+let goals = {};
+let settingsDraft = false;
+let settingsRevision = 0;
+let lastSidebar, lastActions;
+let requestId = 0;
+let api;
+let browser = null;
+let browserQueue = Promise.resolve();
+let pointer = null;
+let wheel = null;
+
+function node(tag, text, className) {
+  const element = document.createElement(tag);
+  if (text) element.textContent = text;
+  if (className) element.className = className;
+  return element;
+}
+
+function icon(code) {
+  const element = node("span", String.fromCodePoint(parseInt(code, 16)), "glyph");
+  element.setAttribute("aria-hidden", "true");
+  return element;
+}
+
+function text(id, value) {
+  if ($(id).textContent !== value) $(id).textContent = value;
+}
+
+function status(id, value, tone = "") {
+  const element = $(id);
+  element.textContent = value || "";
+  element.hidden = !value;
+  if (id !== "notice") element.className = "form-status " + tone;
+}
+
+function clearPreview() {
+  imageId = -1;
+  browser = null;
+  pointer = null;
+  $("preview").removeAttribute("src");
+  $("preview").hidden = true;
+  $("preview-empty").hidden = false;
+}
+
+function session() {
+  return sessions.find((row) => row.id === selected);
+}
+
+function select(id) {
+  if (selected !== id) clearPreview();
+  selected = id;
+  showSessions();
+}
+
+function showSessions() {
+  view = "sessions";
+  status("notice", "");
+  refresh();
+}
+
+function showSettings() {
+  view = "settings";
+  if (!settingsDraft) {
+    settingsDraft = true;
+    $("api").value = settings.api || "";
+    $("model").value = settings.model || "";
+    $("reasoning-effort").value = settings.reasoningEffort || "xhigh";
+    $("parallel-requests").value = settings.parallelRequests || 1;
+    $("api-key").value = "";
+    hadKey = Boolean(settings.hasKey);
+    $("api-key").placeholder = hadKey ? "Key already set" : "";
+    $("clear-key").hidden = !hadKey;
+    status("settings-status", "");
+  }
+  status("notice", "");
+  renderViews(session());
+}
+
+function showActivity() {
+  view = "activity";
+  status("notice", "");
+  renderViews(session());
+  refresh();
+}
+
+function renderViews(mission) {
+  $("settings-view").hidden = view !== "settings";
+  $("activity-view").hidden = view !== "activity";
+  $("session-view").hidden = view !== "sessions" || !mission;
+  $("empty-view").hidden = view !== "sessions" || !!mission;
+  text("breadcrumb", {settings: "Settings", activity: "AI activity"}[view] || mission?.name || "Sessions");
+  for (const [id, section] of [["settings-nav", "settings"], ["ai-nav", "activity"]]) {
+    if (view === section) $(id).setAttribute("aria-current", "page");
+    else $(id).removeAttribute("aria-current");
+  }
+}
+
+function renderSidebar(data) {
+  const key = JSON.stringify([view, selected, data.sessions.map(({id, name, mode, state}) => [id, name, mode, state])]);
+  if (key !== lastSidebar) {
+    lastSidebar = key;
+    const scroll = $("sessions").scrollTop;
+    const focus = document.activeElement?.dataset.session;
+    $("sessions").replaceChildren(...data.sessions.map((mission) => {
+      const tab = node("button", "", "session-tab");
+      tab.type = "button";
+      tab.dataset.session = mission.id;
+      if (view === "sessions" && mission.id === selected) tab.setAttribute("aria-current", "page");
+      tab.title = mission.name;
+      const symbol = node("span", "", "session-icon");
+      symbol.append(icon(mission.mode === "goal" ? "E81E" : "E9D5"));
+      const details = node("div");
+      details.append(node("h3", mission.name), node("small", states[mission.state], "state-" + mission.state));
+      tab.append(symbol, details);
+      return tab;
+    }));
+    $("sessions").scrollTop = scroll;
+    if (focus) Array.from($("sessions").children).find((tab) => tab.dataset.session === focus)?.focus({preventScroll: true});
+  }
+  text("session-count", data.sessions.length ? String(data.sessions.length) : "");
+  const active = data.sessions.filter((mission) => activeStates.has(mission.state)).length;
+  $("activity-count").hidden = !active;
+  text("activity-count", active ? `${active} active session${active > 1 ? "s" : ""}` : "");
+  const inFlight = data.ai.active.length;
+  const waiting = data.ai.waiting.length;
+  $("queue-shortcut").hidden = !(inFlight || waiting);
+  text("queue-shortcut-text", `AI · ${inFlight} in flight · ${waiting} waiting`);
+  const model = data.settings.model;
+  text("sidebar-model", model.split(/[\\/]/).at(-1) || "Set up a model");
+  $("sidebar-model").title = model;
+}
+
+function actionButton(command, label, glyph, kind = "secondary") {
+  const button = node("button", "", "button " + kind);
+  button.type = "button";
+  button.dataset.do = command;
+  button.append(icon(glyph), document.createTextNode(label));
+  return button;
+}
+
+function renderActions(mission) {
+  const key = mission.id + ":" + mission.state;
+  if (key === lastActions) return;
+  lastActions = key;
+  const state = mission.state;
+  const actions = [];
+  if (!activeStates.has(state)) {
+    actions.push(actionButton("edit", "Edit", "E70F"));
+    actions.push(actionButton("login", "Open Chrome", "E8D7"));
+    actions.push(actionButton("start", ["stopped", "blocked"].includes(state) ? "Resume" : "Start", "E768", "primary"));
+  } else {
+    if (state !== "stopping") actions.push(actionButton("stop", "Stop", "E71A"));
+    if (state === "login") actions.push(actionButton("lock", "Continue automation", "E768", "primary"));
+    if (state === "running") actions.push(actionButton("pause", "Control Chrome", "E769", "primary"));
+    if (state === "paused") actions.push(actionButton("resume", "Resume automation", "E768", "primary"));
+  }
+  $("actions").replaceChildren(...actions);
+}
+
+function ownerName(owner) {
+  return owner ? sessions.find(({id}) => id === owner)?.name || "Session" : "Settings";
+}
+
+function renderLog(id, context, logs, empty, source) {
+  const journal = $(id);
+  const key = JSON.stringify(logs);
+  if (key === journal.dataset.log && context === journal.dataset.context) return;
+  const nearEnd = journal.scrollHeight - journal.scrollTop - journal.clientHeight < 30;
+  const switched = context !== journal.dataset.context;
+  journal.dataset.log = key;
+  journal.dataset.context = context;
+  const entries = logs.map((row) => {
+    const line = node("div", "", "journal-entry");
+    const body = node("div", "", "log-body");
+    body.append(node("small", source(row), "log-source level-" + row.level), node("span", row.text));
+    line.append(node("time", row.time), body);
+    return line;
+  });
+  journal.replaceChildren(...(entries.length ? entries : [node("p", empty)]));
+  if (nearEnd || switched) journal.scrollTop = journal.scrollHeight;
+}
+
+function elapsed(seconds) {
+  const whole = Math.max(0, Math.floor(seconds));
+  if (whole < 60) return `${whole}s`;
+  return `${Math.floor(whole / 60)}m ${String(whole % 60).padStart(2, "0")}s`;
+}
+
+function renderQueue(id, requests, now, waiting) {
+  const items = requests.map((request, index) => {
+    const entry = node("div", "", "queue-entry");
+    const title = node("div");
+    title.append(node("strong", request.label), node("small", ownerName(request.owner)));
+    const age = elapsed(now - (waiting ? request.queuedAt : request.startedAt));
+    entry.append(title, node("span", waiting ? `#${index + 1} · ${age}` : age, "queue-age"));
+    return entry;
+  });
+  $(id).replaceChildren(...(items.length ? items : [
+    node("p", waiting ? "No requests waiting." : "No requests in flight.", "queue-empty"),
+  ]));
+}
+
+function renderActivity(ai) {
+  text("queue-limit", `${ai.limit} concurrent slot${ai.limit > 1 ? "s" : ""}`);
+  text("inflight-count", String(ai.active.length));
+  text("waiting-count", String(ai.waiting.length));
+  renderQueue("queue-active", ai.active, ai.now, false);
+  renderQueue("queue-waiting", ai.waiting, ai.now, true);
+  renderLog("ai-journal", "activity", ai.logs || [], "Start a session or discover models to see AI activity.",
+    (row) => ownerName(row.owner));
+}
+
+function renderChrome(mission, detail) {
+  const manual = ["login", "paused"].includes(mission.state);
+  $("login-info").hidden = !manual || !detail.intervention;
+  text("intervention-message", detail.intervention || "");
+  const frame = manual ? detail.browser : null;
+  if (frame?.token !== browser?.token) {
+    pointer = null;
+    status("browser-input-status", "", "error");
+  }
+  browser = frame;
+  $("browser-toolbar").hidden = !manual;
+  $("browser-keys").hidden = !frame;
+  surface.classList.toggle("interactive", Boolean(frame));
+  surface.tabIndex = frame ? 0 : -1;
+  const selector = $("chrome-tab");
+  const key = JSON.stringify(frame?.tabs || []);
+  if (key !== selector.dataset.tabs) {
+    selector.dataset.tabs = key;
+    selector.replaceChildren(...(frame?.tabs || []).map((tab) => {
+      const option = node("option", tab.label);
+      option.value = tab.id;
+      return option;
+    }));
+  }
+  if (frame && selector.value !== frame.target) selector.value = frame.target;
+  selector.disabled = !frame;
+  for (const button of $("browser-toolbar").querySelectorAll("button")) button.disabled = !frame;
+}
+
+function renderSession(mission, detail, ai) {
+  text("session-title", mission.name);
+  const goalMode = mission.mode === "goal";
+  text("mode-label", goalMode ? "Goal mode" : "Auto mode");
+  text("session-host", mission.host);
+  renderActions(mission);
+  text("session-goal", mission.goal || goals[mission.mode]);
+  const [step, total] = detail.step || [0, mission.max_steps];
+  const estimate = goalMode ? detail.progress : null;
+  const progressLabel = goalMode ? (estimate?.percent === 100 ? "Goal completed" : "Estimated progress") : "Steps";
+  text("step-label", progressLabel);
+  text("step-count", goalMode ? (estimate ? `${estimate.percent}%` : "—") : `${step} / ${total}`);
+  $("steps").hidden = goalMode && !estimate;
+  $("steps").max = goalMode ? 100 : total;
+  $("steps").value = goalMode ? estimate?.percent ?? 0 : step;
+  $("steps").setAttribute("aria-label", progressLabel);
+  $("progress-basis").hidden = !estimate?.basis;
+  text("progress-basis", estimate?.basis || "");
+  const badge = $("preview-status");
+  badge.className = "status status-" + mission.state;
+  const position = ai.waiting.findIndex((request) => request.owner === mission.id);
+  const processing = ai.active.some((request) => request.owner === mission.id);
+  const phase = detail.submitIn ? `Validating in ${detail.submitIn}s` : position !== -1 ? `Waiting for AI · #${position + 1}` :
+    processing ? "Waiting for AI response" : detail.phase;
+  badge.lastElementChild.textContent = mission.state === "running" && phase ? phase : states[mission.state];
+  const activePhase = !goalMode && mission.state === "running" && Boolean(step);
+  $("preview-step").hidden = !activePhase;
+  text("preview-step", activePhase ? `Step ${step}` : "");
+  if (Object.hasOwn(detail, "image")) {
+    const image = $("preview");
+    if (detail.image) image.src = "data:image/jpeg;base64," + detail.image;
+    else image.removeAttribute("src");
+    image.hidden = !detail.image;
+    $("preview-empty").hidden = Boolean(detail.image);
+  }
+  renderChrome(mission, detail);
+  text("preview-hint", activeStates.has(mission.state) ? "Waiting for the Chrome page…" : "Start or open Chrome.");
+  renderLog("journal", mission.id, detail.logs, "Session events will appear here after you start.", (row) => row.area);
+}
+
+async function refresh() {
+  if (!api) return;
+  const request = ++requestId;
+  const lookedUp = selected;
+  try {
+    const data = await api.state(view === "sessions" ? lookedUp : null, imageId, view === "activity");
+    if (request !== requestId) return;
+    sessions = data.sessions;
+    settings = data.settings;
+    goals = data.goals;
+    if (!session() && sessions.length) {
+      selected = sessions[0].id;
+      clearPreview();
+      return refresh();
+    }
+    const mission = session();
+    renderSidebar(data);
+    renderViews(mission);
+    if (mission && view === "sessions" && lookedUp === selected) {
+      imageId = data.detail.imageId;
+      renderSession(mission, data.detail, data.ai);
+    }
+    if (view === "activity") renderActivity(data.ai);
+  } catch {
+    status("notice", "Could not reach the CQMaster engine.");
+  }
+}
+
+function updateStepSetting(mode) {
+  const goalMode = mode === "goal";
+  $("step-setting").hidden = goalMode;
+  $("step-setting-help").hidden = goalMode;
+  missionForm.elements.namedItem("max_steps").disabled = goalMode;
+}
+
+function showMission(mission) {
+  editing = mission?.id || null;
+  missionForm.reset();
+  for (const [name, value] of Object.entries({
+    name: mission?.name || "", url: mission?.url || "", mode: mission?.mode || "goal",
+    goal: mission?.goal || goals.goal || "", max_steps: mission?.max_steps || 150,
+    extra_sites: mission?.extra_sites || "", answer_delay: mission?.answer_delay ?? 0,
+  })) missionForm.elements.namedItem(name).value = value;
+  updateStepSetting(mission?.mode || "goal");
+  $("advanced").open = false;
+  text("mission-heading", editing ? "Edit session" : "New session");
+  text("mission-submit", editing ? "Save session" : "Create session");
+  $("delete-mission").hidden = !editing;
+  status("mission-status", "");
+  dialog.showModal();
+}
+
+async function control(command, button) {
+  button.disabled = true;
+  try {
+    const response = await api.control(selected, command);
+    if (response.error) status("notice", response.error);
+    await refresh();
+  } catch {
+    status("notice", "Could not send the command to CQMaster.");
+  } finally {
+    button.disabled = false;
+  }
+}
+
+document.addEventListener("click", (event) => {
+  const candidate = event.target.closest("button");
+  if (!candidate) return;
+  if (candidate.dataset.session) select(candidate.dataset.session);
+  switch (candidate.dataset.do) {
+    case "settings": showSettings(); break;
+    case "activity": showActivity(); break;
+    case "cancel-settings":
+      settingsDraft = false;
+      settingsRevision += 1;
+      showSessions();
+      break;
+    case "new": showMission(null); break;
+    case "edit": showMission(session()); break;
+    case "start": case "login": case "lock": case "pause": case "resume": case "stop":
+      control(candidate.dataset.do, candidate); break;
+  }
+});
+
+$("home").addEventListener("click", showSessions);
+$("expand-chrome").addEventListener("click", () => {
+  const expanded = $("session-view").classList.toggle("browser-expanded");
+  const label = expanded ? "Restore Chrome panel" : "Expand Chrome panel";
+  $("expand-chrome").setAttribute("aria-label", label);
+  $("expand-chrome").setAttribute("aria-pressed", String(expanded));
+  $("expand-chrome").title = label;
+});
+
+function sendBrowser(action) {
+  if (!browser || !selected || view !== "sessions") return;
+  const id = selected;
+  const token = browser.token;
+  browserQueue = browserQueue.then(async () => {
+    if (selected !== id || browser?.token !== token || view !== "sessions") return;
+    try {
+      const result = await api.browser_input(id, token, action);
+      if (selected === id && browser?.token === token)
+        status("browser-input-status", result.error || "", "error");
+    } catch {
+      if (selected === id) status("browser-input-status", "Could not send input to Chrome.", "error");
+    }
+  });
+}
+
+function browserPoint(event) {
+  const image = $("preview");
+  if (!browser || image.hidden || !image.complete || !image.naturalWidth) return null;
+  const box = image.getBoundingClientRect();
+  const scale = Math.min(box.width / image.naturalWidth, box.height / image.naturalHeight);
+  const width = scale * image.naturalWidth, height = scale * image.naturalHeight;
+  const x = (event.clientX - box.left - (box.width - width) / 2) / width;
+  const y = (event.clientY - box.top - (box.height - height) / 2) / height;
+  return {x, y};
+}
+
+const inside = (point) => point && point.x >= 0 && point.x < 1 && point.y >= 0 && point.y < 1;
+const clamp = (value) => Math.max(0, Math.min(0.99999, value));
+surface.addEventListener("pointerdown", (event) => {
+  if (event.button !== 0 || !event.isPrimary) return;
+  const point = browserPoint(event);
+  if (!inside(point)) return;
+  event.preventDefault();
+  surface.focus({preventScroll: true});
+  surface.setPointerCapture(event.pointerId);
+  pointer = {point, x: event.clientX, y: event.clientY, id: event.pointerId};
+});
+surface.addEventListener("pointerup", (event) => {
+  if (pointer?.id !== event.pointerId) return;
+  const start = pointer;
+  pointer = null;
+  const end = browserPoint(event);
+  if (!end) return;
+  if (Math.hypot(event.clientX - start.x, event.clientY - start.y) >= 6) {
+    sendBrowser({type: "drag", ...start.point, endX: clamp(end.x), endY: clamp(end.y)});
+  } else {
+    sendBrowser({type: "click", ...start.point});
+  }
+});
+surface.addEventListener("pointercancel", () => { pointer = null; });
+surface.addEventListener("wheel", (event) => {
+  const point = browserPoint(event);
+  if (!inside(point)) return;
+  event.preventDefault();
+  if (!wheel) setTimeout(() => {
+    if (wheel && wheel.token === browser?.token) {
+      const {x, y, deltaX, deltaY} = wheel;
+      sendBrowser({type: "wheel", x, y, deltaX, deltaY});
+    }
+    wheel = null;
+  }, 50);
+  if (wheel?.token !== browser.token) wheel = {token: browser.token, ...point, deltaX: 0, deltaY: 0};
+  const multiplier = event.deltaMode === 1 ? 32 : event.deltaMode === 2 ? 600 : 1;
+  for (const axis of ["deltaX", "deltaY"])
+    wheel[axis] = Math.max(-2000, Math.min(2000, wheel[axis] + event[axis] * multiplier));
+}, {passive: false});
+surface.addEventListener("keydown", (event) => {
+  if (!browser || event.isComposing || ["Shift", "Control", "Alt", "Meta"].includes(event.key)) return;
+  if (event.key === "Escape" && event.shiftKey) {
+    event.preventDefault();
+    $("expand-chrome").focus();
+    return;
+  }
+  if (event.ctrlKey && event.key.toLowerCase() === "v") return;
+  event.preventDefault();
+  const modifiers = (event.altKey ? 1 : 0) | (event.ctrlKey ? 2 : 0) | (event.metaKey ? 4 : 0) | (event.shiftKey ? 8 : 0);
+  sendBrowser({type: "key", key: event.key, code: event.code, modifiers});
+});
+surface.addEventListener("paste", (event) => {
+  if (!browser) return;
+  event.preventDefault();
+  const value = event.clipboardData?.getData("text/plain");
+  if (value) sendBrowser({type: "paste", text: value.slice(0, 8192)});
+});
+for (const button of $("browser-toolbar").querySelectorAll("[data-browser]"))
+  button.addEventListener("click", () => sendBrowser({type: button.dataset.browser}));
+$("chrome-tab").addEventListener("change", (event) => sendBrowser({type: "tab", target: event.target.value}));
+
+for (const id of ["dismiss", "cancel"]) $(id).addEventListener("click", () => dialog.close());
+$("delete-mission").addEventListener("click", () => {
+  const mission = sessions.find((row) => row.id === editing);
+  if (!mission) return;
+  text("delete-name", mission.name);
+  status("delete-status", "");
+  deleteDialog.showModal();
+});
+$("delete-cancel").addEventListener("click", () => deleteDialog.close());
+deleteDialog.addEventListener("cancel", (event) => {
+  if ($("delete-confirm").disabled) event.preventDefault();
+});
+$("delete-confirm").addEventListener("click", async () => {
+  const id = editing;
+  const confirm = $("delete-confirm");
+  const cancel = $("delete-cancel");
+  confirm.disabled = cancel.disabled = true;
+  status("delete-status", "");
+  try {
+    const result = await api.delete_mission(id);
+    if (result.error) {
+      status("delete-status", result.error, "error");
+      return;
+    }
+    const index = sessions.findIndex((row) => row.id === id);
+    sessions = sessions.filter((row) => row.id !== id);
+    deleteDialog.close();
+    dialog.close();
+    editing = null;
+    select(sessions[Math.min(Math.max(0, index), sessions.length - 1)]?.id ?? null);
+    if (result.warning) status("notice", result.warning);
+  } catch {
+    status("delete-status", "Could not delete the session.", "error");
+  } finally {
+    confirm.disabled = cancel.disabled = false;
+  }
+});
+missionForm.addEventListener("change", (event) => {
+  if (event.target.name !== "mode") return;
+  updateStepSetting(event.target.value);
+  const field = missionForm.elements.namedItem("goal");
+  if (!field.value.trim() || Object.values(goals).includes(field.value.trim())) field.value = goals[event.target.value];
+});
+missionForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const button = $("mission-submit");
+  button.disabled = true;
+  try {
+    const result = await api.save_mission({...Object.fromEntries(new FormData(missionForm)), id: editing});
+    if (result.error) status("mission-status", result.error, "error");
+    else {
+      dialog.close();
+      select(result.id);
+    }
+  } catch {
+    status("mission-status", "Could not save the session.", "error");
+  } finally {
+    button.disabled = false;
+  }
+});
+
+function settingsValues() {
+  return {...Object.fromEntries(new FormData(settingsForm)), keepKey: hadKey && !$("api-key").value};
+}
+
+$("clear-key").addEventListener("click", () => {
+  hadKey = false;
+  $("api-key").value = "";
+  $("api-key").placeholder = "";
+  $("clear-key").hidden = true;
+  $("api-key").focus();
+});
+
+$("detect").addEventListener("click", async () => {
+  const revision = settingsRevision;
+  $("detect").disabled = true;
+  status("settings-status", "Discovering models… See AI activity for queue status.");
+  try {
+    const result = await api.detect_models(settingsValues());
+    if (revision !== settingsRevision) return;
+    if (result.error) status("settings-status", result.error, "error");
+    else {
+      $("models").replaceChildren(...result.models.map((name) => {
+        const option = node("option");
+        option.value = name;
+        return option;
+      }));
+      if (!result.models.includes($("model").value))
+        $("model").value = result.models.find((name) => name.toLowerCase().includes("qwen")) || result.models[0];
+      status("settings-status", result.models.length === 1 ? "AI server reached. Found 1 model." :
+        `AI server reached. Found ${result.models.length} models.`, "success");
+    }
+  } catch {
+    if (revision === settingsRevision) status("settings-status", "Could not reach the CQMaster engine.", "error");
+  } finally {
+    $("detect").disabled = false;
+  }
+});
+
+settingsForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const button = settingsForm.querySelector("[type=submit]");
+  button.disabled = true;
+  try {
+    const result = await api.save_settings(settingsValues());
+    if (result.error) status("settings-status", result.error, "error");
+    else {
+      hadKey = result.hasKey;
+      $("api-key").value = "";
+      $("api-key").placeholder = hadKey ? "Key already set" : "";
+      $("clear-key").hidden = !hadKey;
+      status("settings-status", "Settings saved.", "success");
+      await refresh();
+    }
+  } catch {
+    status("settings-status", "Could not save settings.", "error");
+  } finally {
+    button.disabled = false;
+  }
+});
+
+function connect() {
+  if (api || !window.pywebview?.api) return;
+  api = window.pywebview.api;
+  async function poll() {
+    await refresh();
+    setTimeout(poll, view === "sessions" && ["login", "paused"].includes(session()?.state) ? 250 : 700);
+  }
+  poll();
+}
+window.addEventListener("pywebviewready", connect);
+connect();

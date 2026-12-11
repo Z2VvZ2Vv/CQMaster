@@ -1,0 +1,570 @@
+import asyncio
+from collections import Counter, deque
+from contextlib import suppress
+from dataclasses import replace
+import json
+import logging
+from math import ceil
+import re
+import threading
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+from . import config
+from .ai_queue import AIQueue
+from .chrome import BrowserError, BrowserSetupError, Chrome, VIEWPORT
+from .driver import BrowserIntervention, NeedUser, NoVisibleEffect, Observation, picture_changed, readable_url
+from .model import InvalidAction, LocalModel, ModelError
+
+
+LOG = logging.getLogger(__name__)
+RECOVERY_LIMIT = 10
+
+
+class Session:
+    def __init__(self, mission, emit, ai_queue=None):
+        self.mission = mission
+        self.emit = emit
+        self.ai_queue = ai_queue
+        self.task = None
+        self.lock = None
+        self.gate = asyncio.Event()
+        self.gate.set()
+        self.input_lock = asyncio.Lock()
+        self.context = None
+        self.manual_mode = None
+        self.manual_frame = None
+        self.revision = 0
+        self.target = None
+        self.seen_targets = set()
+        self.checkpoint = mission.url
+        self.progress = None
+        self.cookies = []
+
+    def event(self, kind, value):
+        self.emit(self.mission.id, kind, value)
+
+    async def open_chrome(self):
+        context = await Chrome.open(config.DATA_DIR / "profils" / self.mission.id, headless=True)
+        self.event("log", "Browser Use connected to Chrome · uBlock Origin Lite loaded.")
+        return context
+
+    async def active_page(self, context):
+        tabs = await context.tabs()
+        if not tabs:
+            return None, tabs
+        current = next((tab for tab in tabs if tab.target == self.target), tabs[-1])
+        opened = [tab for tab in tabs if tab.target not in self.seen_targets]
+        if opened:
+            current = opened[-1]
+        self.target = current.target
+        self.seen_targets = {tab.target for tab in tabs}
+        return current, tabs
+
+    def set_manual(self, state, message=None):
+        self.revision += 1
+        self.manual_mode = state
+        self.manual_frame = None
+        self.event("browser", (None, None))
+        self.event("countdown", None)
+        if state:
+            self.gate.clear()
+            self.event("intervention", message)
+            self.event("state", state)
+        else:
+            self.event("intervention", None)
+            self.event("phase", "Reading the page")
+            self.event("state", "running")
+            self.gate.set()
+
+    async def login(self, context, reason):
+        if self.lock is None:
+            self.lock = asyncio.Event()
+        self.set_manual("login", reason)
+        self.event("log", reason)
+        try:
+            while context.running():
+                try:
+                    await asyncio.wait_for(self.lock.wait(), 0.5)
+                except TimeoutError:
+                    continue
+                self.lock.clear()
+                async with self.input_lock:
+                    page, _ = await self.active_page(context)
+                    if page is None or not self.mission.allows(page.url):
+                        self.event("intervention", "Open the quiz or return to an allowed course address before continuing.")
+                        continue
+                    try:
+                        await self.inspect_credentials(page)
+                    except BrowserIntervention as exc:
+                        self.event("intervention", str(exc))
+                    except (BrowserError, InvalidAction):
+                        self.event("intervention", "Wait for the quiz to finish loading, then continue.")
+                    else:
+                        self.set_manual(None)
+                        self.event("log", "Continuing in the same Chrome tab.")
+                        return
+            raise NeedUser("Chrome closed while waiting for you to finish.")
+        finally:
+            self.lock = None
+
+    async def inspect_credentials(self, page):
+        observation = Observation(page, self.mission)
+        try:
+            await observation.read()
+        finally:
+            await observation.close()
+
+    async def run(self, settings, manual):
+        final_state = "idle"
+        context = visual = None
+        self.event("state", "opening")
+        self.event("preview", None)
+        mode = "Goal" if self.mission.mode == "goal" else "Auto"
+        host = urlsplit(self.checkpoint).netloc
+        self.event("log", f"Session starting · {mode} mode · {host}")
+        try:
+            try:
+                context = self.context = await self.open_chrome()
+                self.target = None
+                self.seen_targets.clear()
+                await context.restore_cookies(self.cookies)
+                page = await context.initial_tab()
+                try:
+                    status = await page.goto(self.checkpoint)
+                except BrowserError:
+                    if not manual:
+                        raise
+                    status = None
+                visual = asyncio.create_task(self.preview(context))
+                if manual:
+                    await self.login(context, "Open the quiz in the Chrome panel and sign in if prompted.")
+                elif status in {401, 403}:
+                    await self.login(context, f"The site returned HTTP {status}. Check access in the Chrome panel.")
+                elif status and status >= 400:
+                    raise NeedUser(f"The quiz site returned HTTP {status}. Open Chrome to check the address.")
+                else:
+                    self.event("state", "running")
+                self.event("ai", ("info", f"Model selected · {settings.model} · reasoning {settings.reasoning_effort}"))
+                async with LocalModel(settings, queue=self.ai_queue, owner=self.mission.id,
+                                      log=lambda level, text: self.event("ai", (level, text))) as model:
+                    await self.drive(context, model)
+                final_state = "done"
+                self.event("log", "Session completed.")
+            finally:
+                if visual is not None:
+                    visual.cancel()
+                    with suppress(asyncio.CancelledError):
+                        await visual
+                self.context = None
+                if self.manual_mode:
+                    self.event("browser", (None, None))
+                self.manual_mode = self.manual_frame = None
+                self.event("countdown", None)
+                self.event("intervention", None)
+                if context is not None:
+                    with suppress(BrowserError):
+                        if context.running() and self.mission.allows(self.checkpoint):
+                            self.cookies = await context.cookies()
+                    await context.close()
+        except asyncio.CancelledError:
+            final_state = "stopped"
+            self.event("log", "Session stopped. The Chrome profile was saved.")
+        except (NeedUser, ModelError, ValueError, BrowserSetupError) as exc:
+            final_state = "blocked"
+            self.event("error", str(exc))
+        except BrowserError as exc:
+            final_state = "blocked"
+            LOG.warning("Chrome session failed", exc_info=exc)
+            self.event("error", "Chrome or the page stopped responding. Open Chrome to check the quiz.")
+        except Exception:
+            final_state = "blocked"
+            LOG.exception("Unexpected failure in a Chrome session")
+            self.event("error", "Unexpected error. See CQMaster.log in the local data folder.")
+        finally:
+            self.lock = None
+            self.event("state", final_state)
+
+    async def preview(self, context):
+        previous = None
+        while context.running():
+            with suppress(BrowserError):
+                revision = self.revision
+                page, _ = await self.active_page(context)
+                manual = self.manual_mode is not None
+                if page and (manual or self.mission.allows(page.url)):
+                    document = await page.document_id() if manual else None
+                    image = await page.screenshot()
+                    current, tabs = await self.active_page(context)
+                    if image is not None and page == current and revision == self.revision:
+                        if manual:
+                            if document == await page.document_id() and revision == self.revision:
+                                if self.manual_frame is None or self.manual_frame[:2] != (page, document):
+                                    self.manual_frame = page, document, uuid4().hex
+                                metadata = {"token": self.manual_frame[2], "target": page.target,
+                                            "tabs": [{"id": tab.target, "label": readable_url(tab.url)} for tab in tabs]}
+                                if (metadata, image) != previous:
+                                    self.event("browser", (image, metadata))
+                                    previous = metadata, image
+                        elif (revision, image) != previous:
+                            self.event("preview", image)
+                            previous = revision, image
+            await asyncio.sleep(0.25 if self.manual_mode else 1.1)
+
+    async def delay_submission(self, revision):
+        clock = asyncio.get_running_loop().time
+        deadline = clock() + self.mission.answer_delay
+        try:
+            while revision == self.revision and (remaining := deadline - clock()) > 0:
+                self.event("countdown", ceil(remaining))
+                await asyncio.sleep(min(remaining, 1))
+        finally:
+            self.event("countdown", None)
+
+    async def interact(self, token, action):
+        async with self.input_lock:
+            frame = self.manual_frame
+            if not self.context or not self.manual_mode or not frame or frame[2] != token:
+                return {"error": "Take control of Chrome before interacting."}
+            page, tabs = await self.active_page(self.context)
+            if page != frame[0] or await page.document_id() != frame[1]:
+                return {"error": "The Chrome tab changed. Wait for the current page."}
+            command = action["type"]
+            if command == "tab":
+                target = next((tab for tab in tabs if tab.target == action.get("target")), None)
+                if target is not None:
+                    await target.command("Page.bringToFront")
+                    self.target = target.target
+            elif command in {"back", "forward"}:
+                await page.history(-1 if command == "back" else 1)
+            elif command == "reload":
+                await page.command("Page.reload")
+            elif command == "home":
+                await page.command("Page.navigate", {"url": self.mission.url})
+            elif command == "key":
+                await page.key(action["key"], action["code"], action["modifiers"])
+            elif command == "paste":
+                await page.command("Input.insertText", {"text": action["text"]})
+            else:
+                x, y = action["x"] * VIEWPORT["width"], action["y"] * VIEWPORT["height"]
+                if command == "wheel":
+                    await page.mouse("mouseWheel", x, y, deltaX=action["deltaX"], deltaY=action["deltaY"])
+                elif command == "drag":
+                    await page.drag(x, y, action["endX"] * VIEWPORT["width"], action["endY"] * VIEWPORT["height"])
+                else:
+                    await page.click(x, y)
+            return {}
+
+    async def drive(self, context, model):
+        history = deque(maxlen=12)
+        repeat = deque(maxlen=24)
+        attempts = deque(maxlen=6)
+        failed_gestures = deque(maxlen=12)
+        rejected_drags = deque(maxlen=12)
+        failures = 0
+        retry_note = ""
+        step_limit = self.mission.max_steps
+        goal_mode = self.mission.mode == "goal"
+        step = 1
+        while goal_mode or step <= step_limit:
+            await self.gate.wait()
+            revision = self.revision
+            page, _ = await self.active_page(context)
+            for _ in range(12):
+                if page is not None and page.url != "about:blank":
+                    break
+                await asyncio.sleep(0.25)
+                page, _ = await self.active_page(context)
+            if revision != self.revision:
+                continue
+            if page is None:
+                raise NeedUser("The quiz tab was closed.")
+            if not self.mission.allows(page.url):
+                await self.login(context, "Chrome left the quiz site. Complete any sign-in, then return to the quiz.")
+                continue
+            observation = Observation(page, self.mission)
+            intervention = None
+            action = None
+            screen = fingerprint = None
+            matching = False
+            try:
+                self.event("phase", "Reading the page")
+                frames = await observation.read()
+                self.checkpoint = page.url
+                self.event("step", (step, step_limit))
+                image = await page.screenshot()
+                if not image:
+                    raise InvalidAction("The question screenshot is unavailable. Retrying.")
+                if (await self.active_page(context))[0] != page or await observation.changed():
+                    raise InvalidAction("The page changed while taking the screenshot.")
+                if revision != self.revision:
+                    continue
+                self.event("preview", image)
+                self.event("phase", "Analyzing the question")
+                goal = self.mission.goal or config.GOALS[self.mission.mode]
+                screen = self.signature(frames)
+                matching = any(zone.get("interaction") for zone in frames)
+                drag_rejected = screen in rejected_drags
+                context_data = {"mode": self.mission.mode, "goal": goal, "recentHistory": list(history), "areas": frames}
+                if goal_mode and self.progress:
+                    context_data["progressEstimate"] = self.progress
+                if failures or drag_rejected:
+                    context_data["recovery"] = {"attempts": list(attempts), "try": self.recovery_hint(
+                        failures, matching, drag_rejected,
+                    )}
+                action = await model.decide(context_data, image, retry_note, step=step)
+                await self.gate.wait()
+                if revision != self.revision:
+                    continue
+                if (await self.active_page(context))[0] != page or await observation.changed():
+                    raise InvalidAction("The question changed during analysis. Reading it again.")
+                kind = action["action"]
+                note = action.get("note")
+                note = " ".join(note.split())[:220] if isinstance(note, str) else ""
+                if kind == "blocked":
+                    reason = f" Obstacle reported: {note}" if note else ""
+                    raise InvalidAction("The quiz is still open. Inspect the visible controls and try a different method." + reason)
+                if kind == "done":
+                    evidence = action.get("evidence")
+                    if not observation.has_evidence(evidence):
+                        raise InvalidAction("Completion evidence must quote exact text from the current page.")
+                    if goal_mode:
+                        self.set_progress(100, " ".join(evidence.split())[:200])
+                    self.event("note", "Goal verified · " + " ".join(evidence.split())[:200])
+                    return
+                if goal_mode:
+                    self.update_progress(action.get("progress"))
+                if kind == "drag":
+                    pair = observation.matching_ids(action)
+                    if pair and (drag_rejected or not observation.native_drag(action)):
+                        kind = "pair"
+                        action = {"action": kind, "source": pair[0], "destination": pair[1]}
+                        note = ""
+                        self.event("log", "Matching exercise · selecting a category and its possibility.")
+                    elif drag_rejected:
+                        raise InvalidAction(self.recovery_hint(failures, matching, True))
+                delayed = self.mission.answer_delay and observation.submits_answer(action)
+                if delayed:
+                    await self.delay_submission(revision)
+                async with self.input_lock:
+                    if revision != self.revision:
+                        continue
+                    if delayed and ((await self.active_page(context))[0] != page or await observation.changed()):
+                        raise InvalidAction("The question changed before validation. Reading it again.")
+                    if kind in {"point", "drag"}:
+                        current_image = await page.screenshot()
+                        if not current_image or picture_changed(image, current_image):
+                            raise InvalidAction("The question layout changed. Use the current screenshot for the gesture.")
+                    if revision != self.revision:
+                        continue
+                    fingerprint = self.signature(frames, action)
+                    if fingerprint in failed_gestures or Counter(repeat)[fingerprint] >= 2:
+                        raise InvalidAction("This action already produced no progress on this screen. Choose a different action.")
+                    repeat.append(fingerprint)
+                    self.event("phase", {"drag": "Dragging", "pair": "Matching the choices"}.get(kind, "Applying the action"))
+                    await observation.act(action, lambda: revision == self.revision)
+                if revision != self.revision:
+                    continue
+                result = {"action": kind, "page": frames[0]["title"], "note": note}
+                if kind == "drag":
+                    self.event("phase", "Checking the drop")
+                    await observation.verify_effect(current_image, "The drag produced no visible change.")
+                    if revision != self.revision:
+                        continue
+                    result["observedResult"] = "The page changed after the drop. Check the placement and site feedback."
+                    self.event("log", "Drag and drop · visible change verified.")
+                elif kind == "pair":
+                    result["observedResult"] = "The page changed after selecting the category and its possibility."
+                    self.event("log", "Pair selection · visible change verified.")
+                elif kind == "click" and observation.matching_target(action):
+                    await observation.tab.mouse("mouseMoved", 0, 0)
+                    await observation.verify_effect(image, "The matching choice showed no visible response.")
+                    if revision != self.revision:
+                        continue
+                history.append(result)
+                if note:
+                    self.event("note", note)
+                failures = 0
+                retry_note = ""
+                attempts.clear()
+            except BrowserIntervention as exc:
+                intervention = str(exc)
+            except (InvalidAction, BrowserError) as exc:
+                if revision != self.revision:
+                    continue
+                if isinstance(exc, BrowserError):
+                    LOG.debug("Chrome action failed", exc_info=exc)
+                failures += 1
+                retry_note = (str(exc) if isinstance(exc, InvalidAction)
+                              else "The control could not be reached. Reading the page again.")
+                if isinstance(exc, NoVisibleEffect):
+                    failed_gestures.append(fingerprint)
+                    if action and action["action"] == "drag" and (matching or not observation.native_drag(action)):
+                        rejected_drags.append(screen)
+                if action:
+                    attempted = self.action_fields(action)
+                    attempted["result"] = retry_note
+                    attempts.append(attempted)
+                self.event("warning", retry_note)
+                if failures >= RECOVERY_LIMIT:
+                    intervention = "Several approaches made no progress. You can take over this page in the Chrome panel."
+            finally:
+                await observation.close()
+            if intervention:
+                if revision == self.revision:
+                    await self.login(context, intervention)
+                    failures = 0
+                    retry_note = ""
+                    repeat.clear()
+                    attempts.clear()
+                    failed_gestures.clear()
+                    rejected_drags.clear()
+                continue
+            step += 1
+            await asyncio.sleep(0.35)
+        raise NeedUser("Step limit reached. The session can resume from its last screen.")
+
+    def set_progress(self, percent, basis):
+        estimate = {"percent": percent, "basis": basis}
+        if self.progress != estimate:
+            self.progress = estimate
+            self.event("progress", estimate)
+
+    def update_progress(self, estimate):
+        if not isinstance(estimate, dict):
+            return
+        percent, basis = estimate.get("percent"), estimate.get("basis")
+        if type(percent) is int and 0 <= percent < 100 and isinstance(basis, str) and basis.strip():
+            self.set_progress(percent, " ".join(basis.split())[:180])
+
+    @staticmethod
+    def recovery_hint(failures, matching, drag_rejected):
+        if drag_rejected and matching:
+            return "Use pair or click/select the category, observe, then click the corresponding possibility. Drag had no effect."
+        if drag_rejected:
+            return "Drag had no effect here. Try a click on the visible control or inspect another part of the current question."
+        if failures >= 3:
+            return "Change strategy. Inspect the diagram or another part of the quiz panel, then try a different supported interaction."
+        return "Re-read the latest screen and try an action that addresses the previous failure."
+
+    @staticmethod
+    def action_fields(action):
+        return {key: action[key] for key in ("action", "target", "option", "direction", "x", "y",
+                                             "source", "destination") if key in action}
+
+    @classmethod
+    def signature(cls, frames, action=None):
+        snapshot = []
+        for zone in frames:
+            text = re.sub(r"\b\d{1,2}:\d{2}(?::\d{2})?\b", "<time>", zone["text"])
+            identified = [item["label"] for item in zone["controls"] if item.get("matchSide")]
+            if action is None:
+                snapshot.append((zone["page"], zone["title"], text[:4500], sorted(identified)))
+            else:
+                states = [(item["label"], item.get("state"), item["visible"],
+                           [opt["selected"] for opt in item.get("options", [])]) for item in zone["controls"]]
+                snapshot.append((zone["page"], zone["scroll"], text[:4500], states))
+        return json.dumps([snapshot, cls.action_fields(action) if action else None], ensure_ascii=False, sort_keys=True)
+
+
+class Runtime:
+    def __init__(self, emit, parallel_requests=1):
+        self.emit = emit
+        self.loop = asyncio.new_event_loop()
+        self.sessions = {}
+        self.ai_queue = AIQueue(parallel_requests, lambda snapshot: self.emit(None, "queue", snapshot))
+        self.thread = threading.Thread(target=self.loop.run_forever, name="CQMaster Chrome", daemon=True)
+        self.thread.start()
+
+    def dispatch(self, command, *args):
+        self.loop.call_soon_threadsafe(command, *args)
+
+    def start(self, mission, settings, manual=False):
+        self.dispatch(self._start, replace(mission), replace(settings), manual)
+
+    def set_parallel_requests(self, limit):
+        self.dispatch(self.ai_queue.set_limit, limit)
+
+    async def discover(self, settings):
+        def log(level, text):
+            self.emit(None, "ai", (level, text))
+
+        try:
+            async with LocalModel(settings, queue=self.ai_queue, log=log) as model:
+                return await model.list_models()
+        except ModelError as exc:
+            log("error", str(exc))
+            raise
+
+    def _start(self, mission, settings, manual):
+        session = self.sessions.get(mission.id)
+        if session and session.task and not session.task.done():
+            return
+        if session is None:
+            session = Session(mission, self.emit, self.ai_queue)
+            self.sessions[mission.id] = session
+        elif session.mission != mission:
+            if session.mission.url != mission.url or not mission.allows(session.checkpoint):
+                session.checkpoint = mission.url
+            if (session.mission.mode, session.mission.url, session.mission.goal) != (mission.mode, mission.url, mission.goal):
+                session.progress = None
+            session.mission = mission
+        session.gate.set()
+        session.lock = asyncio.Event() if manual else None
+        session.task = self.loop.create_task(session.run(settings, manual))
+        session.task.add_done_callback(lambda task: session.event("state", "stopped") if task.cancelled() else None)
+
+    def control(self, mission_id, command):
+        self.dispatch(self._control, mission_id, command)
+
+    def forget(self, mission_id):
+        self.dispatch(self.sessions.pop, mission_id, None)
+
+    def browser_input(self, mission_id, token, action):
+        return asyncio.run_coroutine_threadsafe(self._browser_input(mission_id, token, action), self.loop)
+
+    async def _browser_input(self, mission_id, token, action):
+        session = self.sessions.get(mission_id)
+        if session is None:
+            return {"error": "Open the session in Chrome first."}
+        try:
+            return await session.interact(token, action)
+        except BrowserError:
+            return {"error": "Chrome could not apply the input. Wait for the page and try again."}
+
+    @staticmethod
+    async def _resume(session):
+        async with session.input_lock:
+            if session.manual_mode == "paused" and session.task and not session.task.cancelling():
+                session.set_manual(None)
+                session.event("log", "Automation resumed in the same Chrome tab.")
+
+    def _control(self, mission_id, command):
+        session = self.sessions.get(mission_id)
+        if session is None or session.task is None or session.task.done():
+            return
+        if command == "lock" and session.manual_mode == "login" and session.lock is not None:
+            session.lock.set()
+        if command == "pause" and session.context and session.manual_mode is None:
+            session.set_manual("paused", "You control Chrome. Select Resume automation when ready.")
+            session.event("log", "Automation paused for manual browser control.")
+        if command == "resume" and session.manual_mode == "paused":
+            self.loop.create_task(self._resume(session))
+        if command == "stop" and not session.task.cancelling():
+            session.event("log", "Stop requested.")
+            session.task.cancel()
+
+    async def _shutdown(self):
+        active = [session.task for session in self.sessions.values()
+                  if session.task is not None and not session.task.done()]
+        for task in active:
+            if not task.cancelling():
+                task.cancel()
+        await asyncio.gather(*active, return_exceptions=True)
+        remaining = asyncio.all_tasks() - {asyncio.current_task()}
+        for task in remaining:
+            task.cancel()
+        await asyncio.gather(*remaining, return_exceptions=True)
+
+    def shutdown(self):
+        return asyncio.run_coroutine_threadsafe(self._shutdown(), self.loop)
