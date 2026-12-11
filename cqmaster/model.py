@@ -16,6 +16,9 @@ question or diagram. Write in the quiz language. Omit personal data.
 Set "needs_review": true if you are unsure about a proposed answer. When given
 "answerReview", solve the question again from its wording and evidence. Use any
 grading feedback from the page to revise a rejected answer when editing is available.
+Before submission, check the selected answer against the other visible options.
+Change the selection if needed. Describe correctness as verified only after the
+quiz confirms it.
 
 Available actions
 - {"action":"click","target":3} clicks a button, checkbox, radio button, link or other visible control.
@@ -45,6 +48,8 @@ Read the current question and instructions. The first image is the browser view.
 Extra images are complete illustrations from the same question, even when clipped in the viewport.
 Scroll within the quiz panel if an illustration or the question text is clipped.
 For a checkbox or radio answer, return "click" with the ID of the answer itself.
+If an answer has an ID and visible:false, click its ID. Chrome will scroll it into view.
+Focus on the next action. Reuse earlier reasoning if the question and its evidence are unchanged.
 Set all applicable checkboxes and list choices. Before submitting, compare the selected answers with the
 question and illustration. On Category / Possibility exercises, select a category first,
 then select the corresponding possibility. Use "pair" for identifiable controls, or
@@ -168,12 +173,23 @@ class LocalModel:
             queued = f" · queued {waited:.1f}s" if waited >= 0.1 else ""
             self.log("info", f"{label} sent to {self.host}{queued}")
             started = monotonic()
+            first_text = None
+
+            def publish_update(message):
+                nonlocal first_text
+                if first_text is None:
+                    first_text = monotonic()
+                    self.log("info", f"{label} · first streamed text after {first_text - started:.1f}s")
+                on_update(message)
+
             try:
                 async with self.client.stream(method, path, **kwargs) as response:
                     level = "warning" if response.is_error or response.is_redirect else "success"
                     self.log(level, f"AI server reached · HTTP {response.status_code} · {monotonic() - started:.1f}s")
                     if on_update and response.is_success and "text/event-stream" in response.headers.get("content-type", ""):
-                        return await self.read_stream(response, on_update)
+                        streamed = await self.read_stream(response, publish_update)
+                        self.log("info", f"{label} · stream complete after {monotonic() - started:.1f}s")
+                        return streamed
                     await response.aread()
                     return response
             except httpx.ConnectError as exc:
@@ -214,12 +230,14 @@ class LocalModel:
                 continue
             content = delta.get("content")
             reasoning = delta.get("reasoning_content") or delta.get("reasoning")
-            if isinstance(content, str):
+            has_content = isinstance(content, str) and bool(content)
+            has_reasoning = isinstance(reasoning, str) and bool(reasoning)
+            if has_content:
                 message["content"] += content
-            if isinstance(reasoning, str):
+            if has_reasoning:
                 message["reasoning_content"] += reasoning
             finish = choice.get("finish_reason") or finish
-            if monotonic() - last_update >= 0.12:
+            if (has_content or has_reasoning) and monotonic() - last_update >= 0.12:
                 on_update(message)
                 last_update = monotonic()
         return httpx.Response(response.status_code, json={"choices": [{"message": message, "finish_reason": finish}]})

@@ -1,6 +1,7 @@
 browser-use==1.0.12
 portalocker>=4,<5
 httpx>=0.28,<1
+websockets>=15,<17
 Pillow>=13,<14
 pywebview>=6,<7
 pywin32>=306; sys_platform == "win32"

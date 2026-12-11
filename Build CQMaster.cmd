@@ -18,6 +18,7 @@ if errorlevel 1 goto failed
 set "PYINSTALLER_CONFIG_DIR=%~dp0build\cache"
 set "CQMASTER_EXTENSION_DATA="
 if exist "cqmaster\uBOLite.chromium.zip" set CQMASTER_EXTENSION_DATA=--add-data "../cqmaster/uBOLite.chromium.zip:cqmaster"
+if exist "cqmaster\uBlockOrigin.xpi" set CQMASTER_EXTENSION_DATA=%CQMASTER_EXTENSION_DATA% --add-data "../cqmaster/uBlockOrigin.xpi:cqmaster"
 
 ".venv\Scripts\python.exe" -m PyInstaller --noconfirm --windowed --onefile ^
     --name CQMaster --icon "%~dp0cqmaster\desktop\CQMaster.ico" ^

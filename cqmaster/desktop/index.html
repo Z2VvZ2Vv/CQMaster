@@ -58,7 +58,7 @@
             <span class="empty-spark glyph">&#xE73E;</span>
           </div>
           <h1>Set up your first quiz</h1>
-          <p>Choose a site and a goal. Watch Chrome while the model works.</p>
+          <p>Choose a site and a goal. Follow the quiz while the model works.</p>
           <button class="button primary" type="button" data-do="new"><span class="glyph" aria-hidden="true">&#xE710;</span>New session</button>
         </section>
 
@@ -77,22 +77,22 @@
           <div class="session-grid">
             <section class="card browser-card" aria-labelledby="preview-title">
               <header class="card-head">
-                <h2 id="preview-title"><span class="glyph" aria-hidden="true">&#xE774;</span>Chrome</h2>
-                <button class="icon-button" id="expand-chrome" type="button" aria-label="Expand Chrome panel" aria-pressed="false" title="Expand Chrome panel"><span class="glyph" aria-hidden="true">&#xE740;</span></button>
+                <h2 id="preview-title"><span class="glyph" aria-hidden="true">&#xE774;</span><span id="browser-name">Browser</span></h2>
+                <button class="icon-button" id="expand-chrome" type="button" aria-label="Expand browser panel" aria-pressed="false" title="Expand browser panel"><span class="glyph" aria-hidden="true">&#xE740;</span></button>
               </header>
               <div class="browser-toolbar" id="browser-toolbar" hidden>
                 <button class="icon-button" type="button" data-browser="back" aria-label="Back" title="Back"><span class="glyph" aria-hidden="true">&#xE72B;</span></button>
                 <button class="icon-button" type="button" data-browser="forward" aria-label="Forward" title="Forward"><span class="glyph" aria-hidden="true">&#xE72A;</span></button>
                 <button class="icon-button" type="button" data-browser="reload" aria-label="Reload page" title="Reload page"><span class="glyph" aria-hidden="true">&#xE72C;</span></button>
                 <button class="icon-button" type="button" data-browser="home" aria-label="Open quiz address" title="Open quiz address"><span class="glyph" aria-hidden="true">&#xE80F;</span></button>
-                <select id="chrome-tab" aria-label="Chrome tab"></select>
+                <select id="chrome-tab" aria-label="Browser tab"></select>
                 <button class="button secondary" id="fill-credentials" type="button" data-browser="credentials" hidden>Fill saved sign-in</button>
               </div>
-              <div class="viewport" id="chrome-surface" tabindex="-1" aria-label="Interactive Chrome page" aria-describedby="browser-keys">
-                <img id="preview" draggable="false" alt="Latest screenshot of the Chrome session" hidden>
+              <div class="viewport" id="chrome-surface" tabindex="-1" aria-label="Interactive browser page" aria-describedby="browser-keys">
+                <img id="preview" draggable="false" alt="Latest screenshot of the browser session" hidden>
                 <div class="preview-empty" id="preview-empty">
                   <span class="glyph" aria-hidden="true">&#xE8A7;</span>
-                  <p id="preview-hint">Start the session to see Chrome here.</p>
+                  <p id="preview-hint">Start the session to see the browser here.</p>
                 </div>
               </div>
               <p class="browser-keys" id="browser-keys" hidden>Click the page to type. Shift+Esc returns focus to CQMaster.</p>
@@ -216,7 +216,7 @@
   <dialog id="delete-dialog" aria-labelledby="delete-heading" aria-describedby="delete-message">
     <header class="dialog-head"><h2 id="delete-heading">Delete session?</h2></header>
     <div class="dialog-fields">
-      <p id="delete-message">Delete <strong id="delete-name"></strong> and its saved Chrome profile from this PC?</p>
+      <p id="delete-message">Delete <strong id="delete-name"></strong> and its saved browser profile from this PC?</p>
       <p class="form-status error" id="delete-status" role="status" hidden></p>
     </div>
     <footer class="card-footer">

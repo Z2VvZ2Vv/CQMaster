@@ -33,6 +33,10 @@ class BrowserError(Exception):
     pass
 
 
+class DocumentChanged(BrowserError):
+    pass
+
+
 class BrowserSetupError(BrowserError):
     pass
 
@@ -176,7 +180,19 @@ class Chrome:
                                        timeout=timeout)
             return reply.get("result") or {}
         except Exception as exc:
-            raise BrowserError(f"Chrome could not complete {method}.") from exc
+            detail = str(exc).casefold()
+            if any(message in detail for message in (
+                "context was destroyed", "cannot find context", "cannot find execution context",
+                "no frame for given id", "frame was detached", "could not find object with given id",
+            )):
+                raise DocumentChanged(f"Chrome replaced the document during {method}. Reading the current page.") from exc
+            if isinstance(exc, TimeoutError) or "timed out" in detail or "timeouterror" in detail:
+                reason = " · timed out"
+            elif "session with given id not found" in detail or "target closed" in detail:
+                reason = " · debugging session lost"
+            else:
+                reason = ""
+            raise BrowserError(f"Chrome could not complete {method}{reason}.") from exc
 
     async def refresh_sessions(self, *, reconnect=False):
         async with self.session_lock:
@@ -306,21 +322,50 @@ class Tab:
         except BrowserError:
             return None
 
-    async def pending_dialog(self):
+    async def pending_dialog(self, *, strict=False):
         try:
             reply = await self.chrome.harness({"meta": "pending_dialog"}, timeout=1)
             dialog = reply.get("dialog")
             if not dialog:
                 return None, None
+        except (OSError, RuntimeError, ValueError) as exc:
+            if strict:
+                raise BrowserError("Chrome could not check for a confirmation dialog.") from exc
+            return None, None
+        try:
             events = await self.chrome.harness({"meta": "drain_events"}, timeout=1)
             session = next((event.get("session_id") for event in reversed(events["events"])
                             if event["method"] == "Page.javascriptDialogOpening" and event["params"] == dialog), None)
-            return dialog, session
-        except (OSError, RuntimeError):
-            return None, None
+        except (OSError, RuntimeError, ValueError):
+            session = None
+        return dialog, session
 
     async def document_id(self):
         return (await self.command("Page.getFrameTree"))["frameTree"]["frame"]["loaderId"]
+
+    async def reload_for_recovery(self, can_continue):
+        session = await self.chrome.session(self.target)
+        frame = (await self.chrome.command("Page.getFrameTree", session=session))["frameTree"]["frame"]
+        if not can_continue() or frame["url"] + frame.get("urlFragment", "") != self.url:
+            return False
+        # A plain CDP reload can resend a form POST in headless Chrome.
+        navigation = await self.chrome.command("Page.navigate", {
+            "url": self.url, "transitionType": "reload",
+        }, session=session)
+        if navigation.get("errorText"):
+            raise BrowserError("Chrome could not reload the open quiz tab.")
+        loader = navigation.get("loaderId")
+        if not loader:
+            raise BrowserError("Chrome did not start a new document for the quiz tab.")
+        # Wait for the new document without requiring a working JavaScript context.
+        deadline = asyncio.get_running_loop().time() + 5
+        while asyncio.get_running_loop().time() < deadline:
+            with suppress(BrowserError):
+                tree = await self.chrome.command("Page.getFrameTree", session=session, timeout=1)
+                if tree["frameTree"]["frame"]["loaderId"] == loader:
+                    break
+            await asyncio.sleep(0.2)
+        return True
 
     async def frames(self):
         root = (await self.command("Page.getFrameTree"))["frameTree"]
@@ -429,3 +474,14 @@ class Frame:
         if result.get("exceptionDetails"):
             raise BrowserError("Chrome could not interact with the current document.")
         return result["result"].get("value" if by_value else "objectId")
+
+    async def frame_owner(self, child, group, *, scroll=False):
+        owner = await self.command("DOM.getFrameOwner", {"frameId": child.id})
+        if scroll:
+            await self.command("DOM.scrollIntoViewIfNeeded", {"backendNodeId": owner["backendNodeId"]})
+        node = await self.command("DOM.resolveNode", {"backendNodeId": owner["backendNodeId"], "objectGroup": group})
+        return node["object"]["objectId"]
+
+    async def child_context(self, ref):
+        node = await self.command("DOM.describeNode", {"objectId": ref})
+        return node["node"].get("frameId")

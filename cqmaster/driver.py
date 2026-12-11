@@ -86,10 +86,8 @@ class Observation:
                 parent = found.get(frame.parent)
                 if parent is None:
                     continue
-                owner = await parent.command("DOM.getFrameOwner", {"frameId": frame.id})
-                node = await parent.command("DOM.resolveNode", {"backendNodeId": owner["backendNodeId"],
-                                                               "objectGroup": self.group})
-                visible = await parent.call(node["object"]["objectId"], """function () {
+                owner = await parent.frame_owner(frame, self.group)
+                visible = owner and await parent.call(owner, """function () {
                     if (!this.isConnected || this.closest('[hidden],[inert],[aria-hidden=true]')) return false;
                     const box = this.getBoundingClientRect();
                     return box.width > 0 && box.height > 0 && box.right > 0 && box.left < innerWidth &&
@@ -109,13 +107,13 @@ class Observation:
     async def read(self):
         self.frames = await self.tab.frames()
         if not self.frames or next(iter(self.frames.values())).url != self.tab.url:
-            raise InvalidAction("The page is still loading.")
+            raise PageChanged("The page is still loading.")
         areas = []
         for frame in await self.allowed_frames(self.frames):
             world = await frame.world()
             root = await frame.evaluate(self.expression(frame, f"({SNAPSHOT})()"), world, group=self.group)
             if not root:
-                raise InvalidAction("The displayed area changed. Read the quiz again.")
+                raise PageChanged("The displayed area changed. Reading the quiz again.")
             data = await frame.call(root, "function () { return this.data; }")
             self.readings[frame] = world, root, data
             if data["auth"]:
@@ -188,6 +186,11 @@ class Observation:
                    any(control["kind"] in ANSWER_CONTROLS for control in data["controls"])
                    for _, _, data in self.readings.values())
 
+    def has_selected_answer(self):
+        return any(control["kind"] in {"radio", "checkbox", "option"}
+                   and control.get("state") in (True, "true")
+                   for _, _, data in self.readings.values() for control in data["controls"])
+
     def incorrect_feedback(self):
         return {clean_text(line)[:180] for _, _, data in self.readings.values()
                 for line in (*data["headings"], *data["feedback"], *data["text"].splitlines())
@@ -208,8 +211,9 @@ class Observation:
         current_frames = await self.tab.frames()
         if await self.allowed_frames(current_frames) != list(self.readings):
             return True
+        comparison_only = "false" if effect else "true"
         for frame, (world, _, data) in self.readings.items():
-            current = await frame.evaluate(self.expression(frame, f"({SNAPSHOT})().data"), world)
+            current = await frame.evaluate(self.expression(frame, f"({SNAPSHOT})({comparison_only}).data"), world)
             if not current or (data != current if effect else self.page_content(data) != self.page_content(current)):
                 return True
         return False
@@ -517,12 +521,10 @@ class Observation:
         current = frame
         while current.parent:
             parent = self.frames[current.parent]
-            owner = await parent.command("DOM.getFrameOwner", {"frameId": current.id})
-            if scroll:
-                await parent.command("DOM.scrollIntoViewIfNeeded", {"backendNodeId": owner["backendNodeId"]})
-            node = await parent.command("DOM.resolveNode", {"backendNodeId": owner["backendNodeId"],
-                                                           "objectGroup": self.group})
-            left, top = await parent.call(node["object"]["objectId"], """function () {
+            owner = await parent.frame_owner(current, self.group, scroll=scroll)
+            if not owner:
+                raise PageChanged("The question panel changed. Reading the quiz again.")
+            left, top = await parent.call(owner, """function () {
                 const box = this.getBoundingClientRect();
                 return [box.x + this.clientLeft, box.y + this.clientTop];
             }""")
@@ -560,8 +562,7 @@ class Observation:
                 break
             if not target["frame"]:
                 return frame
-            node = await frame.command("DOM.describeNode", {"objectId": hit})
-            frame = self.frames.get(node["node"].get("frameId"))
+            frame = self.frames.get(await frame.child_context(hit))
             x, y = x - target["x"], y - target["y"]
         raise InvalidAction("This point is outside the permitted quiz area.")
 

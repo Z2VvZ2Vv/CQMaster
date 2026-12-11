@@ -19,7 +19,7 @@ from pywintypes import error as WindowsError
 from .config import DATA_DIR, GOALS, MAX_ANSWER_DELAY, Mission, Settings, load_config, origin, save_config, web_url
 from .login import default_sign_in, protect
 from .model import ModelError
-from .runtime import Runtime
+from .runtime import Runtime, browser_name
 
 
 BUSY = {"opening", "login", "running", "paused", "stopping"}
@@ -54,6 +54,7 @@ def valid_browser_input(action):
 class Desktop:
     def __init__(self):
         self._settings, self._missions = load_config()
+        self._browser_name = browser_name()
         self._lock = RLock()
         self._states = defaultdict(lambda: "idle")
         self._logs = defaultdict(lambda: deque(maxlen=150))
@@ -131,7 +132,8 @@ class Desktop:
                 queue["logs"] = list(self._ai_log)
         if version != image_id or not content:
             detail["image"] = base64.b64encode(content).decode("ascii") if content else None
-        return {"sessions": sessions, "detail": detail, "settings": values, "goals": GOALS, "ai": queue}
+        return {"sessions": sessions, "detail": detail, "settings": values, "goals": GOALS, "ai": queue,
+                "browserName": self._browser_name}
 
     def _mission(self, mission_id):
         return next((row for row in self._missions if row.id == mission_id), None)

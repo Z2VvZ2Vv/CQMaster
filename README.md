@@ -1,38 +1,38 @@
 # CQMaster
 
-CQMaster is a Windows app that runs quizzes in Google Chrome using an OpenAI-compatible API. Each session has a separate Chrome profile, and multiple sessions can run at once.
+CQMaster is a Windows app that runs quizzes using an OpenAI-compatible API. Each session has its own browser profile, and multiple sessions can run at once.
 
 ## Launch
 
-Double-click `dist\CQMaster.exe`. CQMaster uses Microsoft Edge WebView2 for its desktop interface and [Browser Use 1.0.12](https://pypi.org/project/browser-use/1.0.12/) to control the installed Google Chrome. The Browser Use helper runs locally for each Chrome session. CQMaster's quiz runner selects answers and verifies their effect. Its light and dark colors follow the Windows app theme.
+Double-click `dist\CQMaster.exe`. CQMaster prefers Firefox and controls it through [Mozilla WebDriver BiDi](https://developer.mozilla.org/en-US/docs/Web/WebDriver/How_to/Create_BiDi_connection). It can use an installed Firefox or the copy in the `Firefox` directory beside the executable. When Firefox is absent, it uses Google Chrome through [Browser Use 1.0.12](https://pypi.org/project/browser-use/1.0.12/). Microsoft Edge WebView2 displays the desktop interface.
 
 To run from source, double-click `CQMaster.cmd`. If the executable is missing, the launcher uses Python 3.11 or later and installs dependencies in `.venv` on first launch.
 
-To share CQMaster with another Windows x64 PC, copy `dist\CQMaster.exe`. The executable bundles Python and Python.NET. Google Chrome and the WebView2 Runtime must be installed on the destination PC.
+To share CQMaster with another Windows x64 PC, copy `dist\CQMaster.exe` and its `Firefox` directory if present. The executable bundles Python and Python.NET. The destination PC also needs the WebView2 Runtime and a supported browser.
 
-CQMaster loads [uBlock Origin Lite](https://github.com/uBlockOrigin/uBOL-home) before opening the quiz. Lite is the Manifest V3 version for current Chrome. A source installation downloads the official archive from GitHub on first use and verifies its checksum before extracting it into the CQMaster data folder.
+CQMaster loads signed [uBlock Origin](https://addons.mozilla.org/en-US/firefox/addon/ublock-origin/) in Firefox and [uBlock Origin Lite](https://github.com/uBlockOrigin/uBOL-home) in Chrome. Browser profiles and saved cookies are separate, so the first Firefox run can require signing in again.
 
 ## Connect your model
 
 Open **Settings**, enter the local API address, and select **Discover models**. Choose the exact model ID returned by the server. CQMaster adds `/v1` to an address supplied without a path. It uses `GET /models` and `POST /chat/completions`. The optional API key is kept in memory until you close the app.
 
-The default address is `http://pop-os-comfyui.tail917fd3.ts.net:8080`. Windows must be able to reach it over your Tailscale network. CQMaster sends a Chrome screenshot with each decision, so the selected model must accept images.
+The default address is `http://pop-os-comfyui.tail917fd3.ts.net:8080`. Windows must be able to reach it over your Tailscale network. CQMaster sends a browser screenshot with each decision, so the selected model must accept images.
 
-CQMaster uses fast mode for navigation and light reasoning (`low`) for quiz answers. It requests `xhigh` when the model flags uncertainty, when the quiz reports a wrong answer, or when several browser actions fail to make progress. When the API rejects a reasoning setting, CQMaster records the fallback in **Advanced Logs**.
+CQMaster uses fast mode for navigation and light reasoning (`low`) for quiz answers. It requests `xhigh` to review selected answers before submitting when a deep review is still needed, when the model flags uncertainty, when the quiz reports a wrong answer, or when several browser actions fail to make progress. When the API rejects a reasoning setting, CQMaster records the fallback in **Advanced Logs**.
 
 ## Run a quiz
 
 1. Select **New session** and enter a name, starting address, and goal. **Auto** stops at the result of one quiz or at its step limit. **Goal** follows the requested objective and shows an estimate of overall progress when the course provides enough evidence. CQMaster shows 100% once it verifies the result.
-2. Select **Start** to begin automation or **Open Chrome** to use the page manually first. When a sign-in or verification interrupts automation, finish it in the Chrome panel and select **Continue automation** once the quiz is visible. CQMaster continues in the same Chrome session.
-3. Use a separate session for each account. **Control Chrome** pauses automation so you can click, scroll, drag, type, or switch tabs in the panel. **Resume automation** rereads the current page. **Stop** closes that session’s Chrome process.
+2. Select **Start** to begin automation or **Open Firefox** to use the page manually first. When a sign-in or verification interrupts automation, finish it in the browser panel and select **Continue automation** once the quiz is visible.
+3. Use a separate session for each account. **Control Firefox** pauses automation so you can click, scroll, drag, type, or switch tabs in the panel. **Resume automation** rereads the current page. **Stop** closes that session’s browser process.
 
-In **Edit session**, open **Sign-in credentials** to save a username and password. NetAcad courses use `https://auth.netacad.com` by default. For other providers, enter the separate sign-in address if needed. With **Start**, CQMaster can fill and submit an email page followed by a password page, then continue when the quiz loads. If the site asks for verification or needs manual input, use the Chrome panel and select **Continue automation** when back on the quiz. **Fill saved sign-in** is also available in the manual Chrome panel. Windows encrypts the credentials for the current Windows user.
+In **Edit session**, open **Sign-in credentials** to save a username and password. NetAcad courses use `https://auth.netacad.com` by default. For other providers, enter the separate sign-in address if needed. With **Start**, CQMaster can fill and submit an email page followed by a password page, then continue when the quiz loads. If the site asks for verification or needs manual input, use the browser panel and select **Continue automation** when back on the quiz. **Fill saved sign-in** is also available in the manual browser panel. Windows encrypts the credentials for the current Windows user.
 
-Set **Wait before validating an answer** in the session settings to delay automated submissions. CQMaster shows the countdown in the Chrome panel and rereads the question if it changes before validation.
+Set **Wait before validating an answer** in the session settings to delay automated submissions. CQMaster shows the countdown in the browser panel and rereads the question if it changes before validation.
 
-If Chrome loses its connection after a quiz submission, CQMaster reconnects to the open tab and reads it again. **Continue automation** also refreshes the connection if the first check cannot read the page.
+CQMaster first retries the open quiz in place when the browser reports a problem. It can reload the tab once per run if the same page stays unreadable after checking its browser connection. When it sees selected answers that have not been submitted, it keeps the quiz tab open to preserve them. **Continue automation** uses the same recovery steps.
 
-To delete a session, stop it first if it is running, then select **Edit**, **Delete session**, and confirm. CQMaster removes the session and its saved Chrome profile from the PC.
+To delete a session, stop it first if it is running, then select **Edit**, **Delete session**, and confirm. CQMaster removes the session and its saved browser profiles from the PC.
 
 Add extra course addresses in the session’s **Advanced options** if a course spans several origins. CQMaster reads category and possibility controls inside embedded quiz panels and includes matching illustrations with the browser view. It scrolls to the choices, clicks the category and its answer, and verifies a visible change before applying the next pair.
 

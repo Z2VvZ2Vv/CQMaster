@@ -6,6 +6,7 @@ from importlib.metadata import version
 import json
 import logging
 from math import ceil
+import os
 import re
 import threading
 from urllib.parse import urlsplit
@@ -13,15 +14,17 @@ from uuid import uuid4
 
 from . import config
 from .ai_queue import AIQueue
-from .chrome import BrowserError, BrowserSetupError, Chrome, VIEWPORT
+from .chrome import BrowserError, BrowserSetupError, Chrome, DocumentChanged, VIEWPORT
 from .driver import BrowserIntervention, NeedUser, NoVisibleEffect, Observation, PageChanged, picture_changed, readable_url
+from .firefox import Firefox, firefox_executable
 from .login import fill_form, sign_in_origins
 from .model import InvalidAction, LocalModel, ModelError
 
 
 LOG = logging.getLogger(__name__)
 FAST_RECOVERY_LIMIT = 2
-CHROME_RECOVERY_LIMIT = 3
+DEEP_RECOVERY_LIMIT = 3
+CHROME_RECOVERY_LIMIT = 4
 QUIZ_CONFIRMATION = re.compile(r"\b(?:submit|submission|finish|soumettre|soumission|valider|envoyer|terminer)\b",
                                re.IGNORECASE)
 SIGN_IN_MESSAGES = {
@@ -30,6 +33,13 @@ SIGN_IN_MESSAGES = {
     "unreadable": "Windows could not read these credentials. Enter them again in the session settings.",
     "verification": "Complete the verification in Chrome, then continue automation.",
 }
+
+
+def browser_name():
+    requested = os.environ.get("CQMASTER_BROWSER", "").lower()
+    if requested in {"firefox", "chrome"}:
+        return requested.title()
+    return "Firefox" if firefox_executable() else "Chrome"
 
 
 class Session:
@@ -51,12 +61,22 @@ class Session:
         self.checkpoint = mission.url
         self.progress = None
         self.cookies = []
+        self.reload_attempted = False
+        self.draft_tab = None
+        self.browser_name = browser_name()
 
     def event(self, kind, value):
+        if self.browser_name == "Firefox" and kind in {"phase", "log", "warning", "error", "intervention"} and isinstance(value, str):
+            value = value.replace("Chrome", "Firefox")
         self.emit(self.mission.id, kind, value)
 
-    async def open_chrome(self):
-        context = await Chrome.open(config.DATA_DIR / "profils" / self.mission.id, headless=True)
+    async def open_browser(self):
+        profile = config.DATA_DIR / "profils" / self.mission.id
+        if self.browser_name == "Firefox":
+            context = await Firefox.open(profile / "firefox", headless=True)
+            self.event("log", "Firefox connected via WebDriver BiDi · uBlock Origin loaded.")
+            return context
+        context = await Chrome.open(profile, headless=True)
         self.event("log", f"Browser Use {version('browser-use')} connected to Chrome · uBlock Origin Lite loaded.")
         return context
 
@@ -129,22 +149,70 @@ class Session:
             self.lock = None
 
     async def check_resume_page(self, context):
-        for attempt in range(3):
+        failures = 0
+        failed_page = None
+        for attempt in range(CHROME_RECOVERY_LIMIT + 1):
+            page = None
             try:
                 page, _ = await self.active_page(context)
                 if page is None or not self.can_read_course(page.url):
                     raise BrowserIntervention("Open the quiz or return to an allowed course address before continuing.")
                 await self.inspect_credentials(page)
                 return
+            except DocumentChanged:
+                failures = 0
+                if attempt == CHROME_RECOVERY_LIMIT:
+                    raise
             except BrowserError:
-                if attempt == 2:
+                if attempt == CHROME_RECOVERY_LIMIT:
                     raise
-                self.event("log", "Refreshing the Chrome connection before resuming the open quiz.")
-                await context.refresh_sessions(reconnect=attempt > 0)
+                if page != failed_page:
+                    failures = 0
+                    failed_page = page
+                failures += 1
+                try:
+                    await self.recover_chrome(context, failures, page, unreadable=True)
+                except BrowserError as exc:
+                    self.event("warning", str(exc))
             except InvalidAction:
-                if attempt == 2:
+                failures = 0
+                if attempt == CHROME_RECOVERY_LIMIT:
                     raise
-                await asyncio.sleep(0.25)
+            await asyncio.sleep(0.25)
+
+    async def recover_chrome(self, context, attempt, failed_page, *, unreadable):
+        if attempt == 1:
+            self.event("phase", "Reading the open quiz again")
+            return False
+        if attempt < CHROME_RECOVERY_LIMIT:
+            reconnect = attempt > 2
+            self.event("phase", "Recovering the Chrome connection")
+            if self.browser_name == "Firefox":
+                self.event("log", "Checking the Firefox WebDriver session.")
+            else:
+                self.event("log", "Reconnecting Browser Use to Chrome." if reconnect else
+                           "Refreshing Chrome’s debugging sessions.")
+            await context.refresh_sessions(reconnect=reconnect)
+            return False
+        if not unreadable:
+            return False
+        if self.reload_attempted:
+            self.event("log", "Chrome has already reloaded during this run. Retrying in the current tab.")
+            return False
+        if failed_page is not None and self.draft_tab == failed_page.target:
+            self.event("log", "Keeping the selected answers. Retrying without reloading the quiz.")
+            return False
+        revision = self.revision
+        page, _ = await self.active_page(context)
+        if page is None or page != failed_page or not self.can_read_course(page.url):
+            return False
+        dialog, _ = await page.pending_dialog(strict=True)
+        if dialog:
+            raise BrowserIntervention("Chrome is waiting for a site dialog. Respond in the Chrome panel to continue.")
+        self.event("phase", "Reloading the open quiz tab")
+        self.event("log", "Chrome still cannot read the quiz. Attempting to reload the same tab.")
+        self.reload_attempted = True
+        return await page.reload_for_recovery(lambda: revision == self.revision)
 
     async def confirm_submission(self, page, pending):
         if not pending or pending[:2] != (page.target, self.revision):
@@ -159,6 +227,7 @@ class Session:
         if session is None:
             session = await page.chrome.session(page.target)
         await page.chrome.command("Page.handleJavaScriptDialog", {"accept": True}, session=session, timeout=2)
+        self.draft_tab = None
         self.event("log", "Confirmed the quiz submission in Chrome.")
         return True
 
@@ -220,7 +289,9 @@ class Session:
         self.event("log", f"Session starting · {mode} mode · {host}")
         try:
             try:
-                context = self.context = await self.open_chrome()
+                context = self.context = await self.open_browser()
+                self.reload_attempted = False
+                self.draft_tab = None
                 self.target = None
                 self.seen_targets.clear()
                 await context.restore_cookies(self.cookies)
@@ -364,8 +435,10 @@ class Session:
         failed_gestures = deque(maxlen=12)
         rejected_drags = deque(maxlen=12)
         reviewed = deque(maxlen=24)
+        deliberated = deque(maxlen=24)
         failures = 0
-        chrome_failures = 0
+        read_failures = action_failures = 0
+        failed_read_page = None
         retry_note = ""
         review_request = None
         feedback_pending = None
@@ -382,7 +455,9 @@ class Session:
             action = None
             screen = fingerprint = None
             matching = False
-            recovering = technical = asked_model = False
+            recovering = asked_model = False
+            reading = True
+            technical_attempt = 0
             sign_in = False
             try:
                 page, _ = await self.active_page(context)
@@ -399,12 +474,19 @@ class Session:
                     await self.login(context, "Chrome left the quiz site. Complete any sign-in, then return to the quiz.",
                                      automatic=True)
                     continue
+                reading = False
                 if await self.confirm_submission(page, submission_pending):
                     submission_pending = None
                 observation = Observation(page, self.mission)
                 self.event("phase", "Reading the page")
+                reading = True
                 frames = await observation.read()
+                reading = False
+                self.draft_tab = page.target if observation.has_selected_answer() else None
                 self.checkpoint = page.url
+                if read_failures:
+                    self.event("log", "Chrome recovered · read the current quiz tab.")
+                    read_failures = 0
                 self.event("step", (step, step_limit))
                 image = await page.screenshot()
                 if not image:
@@ -479,12 +561,22 @@ class Session:
                     self.event("note", "Goal verified · " + " ".join(evidence.split())[:200])
                     return
                 answer = observation.is_answer_action(action)
-                if answer and effort != "xhigh":
+                submit = observation.submits_answer(action)
+                question = (revision, screen)
+                if answer and effort == "xhigh":
+                    deliberated.append(question)
+                elif answer:
                     needs_review = action.get("needs_review") is True and screen not in reviewed
-                    if needs_review or effort == "none":
-                        level = "xhigh" if needs_review else "low"
-                        reason = "The model flagged an uncertain answer." if needs_review else "A quiz answer needs a reasoning pass."
-                        review_request = (revision, screen, level, {"reason": reason, "proposal": self.action_fields(action)})
+                    before_submit = submit and question not in deliberated and observation.has_selected_answer()
+                    if before_submit or needs_review or effort == "none":
+                        level = "xhigh" if before_submit or needs_review else "low"
+                        reason = ("Recheck the question and selected answer before submitting." if before_submit else
+                                  "The model flagged an uncertain answer." if needs_review else
+                                  "A quiz answer needs a reasoning pass.")
+                        proposal = self.action_fields(action)
+                        if isinstance(action.get("answer"), str):
+                            proposal["answer"] = action["answer"][:250]
+                        review_request = (revision, screen, level, {"reason": reason, "proposal": proposal})
                         if needs_review:
                             reviewed.append(screen)
                         step += 1
@@ -498,7 +590,6 @@ class Session:
                         self.event("log", "Matching exercise · selecting a category and its possibility.")
                     elif drag_rejected:
                         raise InvalidAction(self.recovery_hint(failures, matching, True))
-                submit = observation.submits_answer(action)
                 delayed = self.mission.answer_delay and submit
                 if delayed:
                     await self.delay_submission(revision)
@@ -521,6 +612,8 @@ class Session:
                                         "match": "Matching the choices"}.get(kind, "Applying the action"))
                     if answer:
                         feedback_pending = (revision, clock() + 8, feedback)
+                        if not submit:
+                            self.draft_tab = page.target
                     if submit:
                         submission_pending = (page.target, revision, clock() + 15)
                     await observation.act(action, lambda: revision == self.revision)
@@ -556,15 +649,16 @@ class Session:
                 if note:
                     self.event("note", note)
                 failures = 0
-                chrome_failures = 0
+                action_failures = 0
                 retry_note = ""
                 attempts.clear()
             except BrowserIntervention as exc:
                 intervention = str(exc)
                 sign_in = True
-            except PageChanged as exc:
+            except (PageChanged, DocumentChanged) as exc:
                 self.event("warning", str(exc))
                 failures = 0
+                read_failures = action_failures = 0
                 attempts.clear()
                 retry_note = ""
             except ModelError as exc:
@@ -575,8 +669,17 @@ class Session:
             except BrowserError as exc:
                 if revision != self.revision:
                     continue
-                chrome_failures += 1
-                technical = True
+                if reading:
+                    if page != failed_read_page:
+                        read_failures = 0
+                        failed_read_page = page
+                    read_failures += 1
+                    technical_attempt = read_failures
+                else:
+                    action_failures += 1
+                    technical_attempt = action_failures
+                LOG.warning("Chrome %s failed (attempt %s): %s", "read" if reading else "interaction",
+                            technical_attempt, exc)
                 self.event("warning", str(exc))
             except InvalidAction as exc:
                 if revision != self.revision:
@@ -592,14 +695,14 @@ class Session:
                     attempted["result"] = retry_note
                     attempts.append(attempted)
                 self.event("warning", retry_note)
-                if recovering:
-                    intervention = "The quiz needs help. You can take over this page in the Chrome panel."
+                exhausted = failures >= FAST_RECOVERY_LIMIT + DEEP_RECOVERY_LIMIT
+                if recovering and (exhausted or (not goal_mode and step >= step_limit)):
+                    intervention = "The quiz still needs help after several approaches. You can take over the open Chrome tab."
             finally:
                 if observation is not None:
                     await observation.close()
-            if technical and revision == self.revision:
-                if chrome_failures <= CHROME_RECOVERY_LIMIT:
-                    self.event("phase", "Recovering the Chrome connection")
+            if technical_attempt and revision == self.revision:
+                if technical_attempt <= CHROME_RECOVERY_LIMIT:
                     try:
                         async with self.input_lock:
                             if revision != self.revision:
@@ -607,19 +710,34 @@ class Session:
                             if page is not None and await self.confirm_submission(page, submission_pending):
                                 submission_pending = None
                             else:
-                                await context.refresh_sessions(reconnect=chrome_failures > 1)
-                        self.event("log", "Chrome recovered · rereading the current tab.")
+                                reloaded = await self.recover_chrome(context, technical_attempt, page, unreadable=reading)
+                                if reloaded:
+                                    submission_pending = None
+                                    feedback_pending = review_request = None
+                                    failures = 0
+                                    retry_note = ""
+                                    repeat.clear()
+                                    attempts.clear()
+                                    failed_gestures.clear()
+                                    rejected_drags.clear()
+                                    reviewed.clear()
+                                    deliberated.clear()
+                    except BrowserIntervention as exc:
+                        intervention = str(exc)
                     except BrowserError as exc:
                         self.event("warning", str(exc))
-                    step += int(asked_model)
-                    await asyncio.sleep(0.25 * chrome_failures)
-                    continue
-                intervention = "Chrome could not read the open quiz after reconnecting."
+                    if intervention is None:
+                        step += int(asked_model)
+                        await asyncio.sleep(0.5 * technical_attempt)
+                        continue
+                else:
+                    intervention = ("Chrome still cannot read the open quiz after automatic recovery." if reading else
+                                    "Chrome can read the quiz, but the current action still fails after retrying.")
             if intervention:
                 if revision == self.revision:
                     await self.login(context, intervention, automatic=sign_in)
                     failures = 0
-                    chrome_failures = 0
+                    read_failures = action_failures = 0
                     retry_note = ""
                     repeat.clear()
                     attempts.clear()

@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -12,9 +13,11 @@ from urllib.parse import parse_qs, urlsplit
 from cqmaster import config
 from cqmaster.ai_queue import AIQueue
 from cqmaster.chrome import BrowserError, Chrome, Tab
+from cqmaster.driver import Observation
+from cqmaster.firefox import firefox_executable
 from cqmaster.model import LocalModel, ModelError
 from cqmaster.login import default_sign_in, protect, sign_in_origins
-from cqmaster.runtime import Runtime, Session
+from cqmaster.runtime import CHROME_RECOVERY_LIMIT, Runtime, Session
 from cqmaster.ui import Desktop
 
 
@@ -188,6 +191,49 @@ class Fixture(BaseHTTPRequestHandler):
                     }
                 };
                 </script>""")
+        elif path == "/reload-quiz-frame":
+            self.reply(f'<iframe title="Quiz" width="1000" height="700" '
+                       f'src="http://localhost:{self.server.server_port}/reload-quiz"></iframe>')
+        elif path == "/successive-questions":
+            self.reply("""<main><h1>Question de stabilité 1</h1><button>Question suivante</button></main>
+                <nav aria-label="Navigation"></nav>
+                <script>
+                let number = 1;
+                document.querySelector('button').onclick = () => {
+                    ++number;
+                    document.querySelector('h1').textContent = 'Question de stabilité ' + number;
+                    if (number !== 6) return;
+                    document.querySelector('main').innerHTML = '<h1>Question de stabilité 6</h1>' +
+                        '<div style="height:120px;overflow-y:auto"><div style="height:400px"></div>' +
+                        '<label><input type="checkbox">Dernière option à cocher</label></div>';
+                    document.querySelector('nav').innerHTML = '<button>Menu</button>'.repeat(95);
+                    document.querySelector('input').onchange = () => {
+                        document.body.innerHTML = '<h1>Six questions vérifiées</h1>';
+                    };
+                };
+                </script>""")
+        elif path == "/reload-post":
+            self.reply('<form method="post"><input name="answer" value="test"><button>Soumettre</button></form>')
+        elif path == "/reload-quiz":
+            self.reply("""<h1>Question 14 du test de rechargement</h1>
+                <label><input type="radio" checked>Choix de test</label>
+                <button>Soumettre</button>
+                <script>
+                function showNext() {
+                    document.body.innerHTML = '<h1>Question 15 · ' + sessionStorage.submissions +
+                        ' validation</h1><button>Terminer le test de rechargement</button>';
+                    document.querySelector('button').onclick = () => {
+                        document.body.innerHTML = '<h1>Test de rechargement terminé</h1>';
+                    };
+                }
+                if (sessionStorage.submissions) showNext();
+                else document.querySelector('button').onclick = () => {
+                    if (confirm('Soumettre la réponse à la question ?')) {
+                        sessionStorage.submissions = Number(sessionStorage.submissions || 0) + 1;
+                        showNext();
+                    }
+                };
+                </script>""")
         elif path == "/cases":
             self.reply("""<textarea readonly>Quel nombre est pair ?</textarea>
                 <input type="checkbox" id="answer" style="position:absolute;opacity:0;pointer-events:none">
@@ -288,6 +334,10 @@ class Fixture(BaseHTTPRequestHandler):
     def do_POST(self):
         body = self.rfile.read(int(self.headers["Content-Length"]))
         path = urlsplit(self.path).path
+        if path == "/reload-post":
+            self.server.post_submissions.append(body)
+            self.reply("<h1>Réponse reçue</h1>")
+            return
         if path in {"/sso-email", "/sso-password"}:
             data = parse_qs(body.decode("utf-8"))
             self.server.sign_in_submissions.append((path, data))
@@ -327,14 +377,27 @@ class Fixture(BaseHTTPRequestHandler):
         elif "Question du quiz de raisonnement" in text:
             effort = request.get("chat_template_kwargs")
             self.server.reasoning_requests.append((data, effort))
-            if find("Quatre").get("state") or find("Trois").get("state") and "Réponse incorrecte." not in text:
+            if self.server.correct_on_review and find("Trois").get("state") and data.get("answerReview"):
+                action = click("Quatre")
+            elif find("Quatre").get("state") or find("Trois").get("state") and "Réponse incorrecte." not in text:
                 action = click("Soumettre")
             elif "Réponse incorrecte." in text:
                 action = click("Quatre")
             else:
                 action = click("Trois")
-        elif "Question 10 du test de confirmation" in text:
+        elif "Question 10 du test de confirmation" in text or "Question 14 du test de rechargement" in text:
             action = click("Soumettre")
+        elif "Question 15 · 1 validation" in text:
+            action = click("Terminer le test de rechargement")
+        elif "Question de stabilité 6" in text:
+            self.server.clipped_choice_in_view = find("Dernière option à cocher")["visible"]
+            action = click("Dernière option à cocher")
+        elif "Question de stabilité" in text:
+            action = click("Question suivante")
+        elif "Six questions vérifiées" in text:
+            action = {"action": "done", "evidence": "Six questions vérifiées"}
+        elif "Test de rechargement terminé" in text:
+            action = {"action": "done", "evidence": "Test de rechargement terminé"}
         elif "Question 11 · 1 validation" in text:
             action = {"action": "done", "evidence": "Question 11 · 1 validation"}
         elif "Toutes les associations sont confirmées" in text:
@@ -360,6 +423,8 @@ class Fixture(BaseHTTPRequestHandler):
                           "progress": {"percent": 100, "basis": "Un résultat encore absent."}}
             elif attempt == 2:
                 action = {"action": "drag", "source": {"x": 85, "y": 155}, "destination": {"x": 290, "y": 155}}
+            elif attempt == 3:
+                action = {"action": "blocked", "note": "The drop target is not visible."}
             elif "Fruits → Pomme" not in text:
                 action = {"action": "drag", "source": find("Fruits")["id"], "destination": find("Pomme")["id"],
                           "progress": {"percent": 30, "basis": "3 modules sur 10 terminés"}}
@@ -484,11 +549,14 @@ class SessionSettings(unittest.TestCase):
 
 
 class DesktopFlow(unittest.IsolatedAsyncioTestCase):
+    @classmethod
+    def setUpClass(cls):
+        harness = cls.enterClassContext(TemporaryDirectory())
+        cls.enterClassContext(patch.dict(os.environ, {"BH_HOME": harness, "CQMASTER_BROWSER": "chrome"}))
+
     async def asyncSetUp(self):
-        tmp = TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.addCleanup(patch.stopall)
-        patch.object(config, "DATA_DIR", Path(tmp.name)).start()
+        tmp = self.enterContext(TemporaryDirectory())
+        self.enterContext(patch.object(config, "DATA_DIR", Path(tmp)))
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Fixture)
         self.server.vision_seen = threading.Event()
         self.server.barrier = None
@@ -497,8 +565,10 @@ class DesktopFlow(unittest.IsolatedAsyncioTestCase):
         self.server.match_requests = []
         self.server.batch_requests = []
         self.server.reasoning_requests = []
+        self.server.correct_on_review = False
         self.server.diagram_seen = False
         self.server.sign_in_submissions = []
+        self.server.post_submissions = []
         self.server.match_result = ""
         self.server.change_question = threading.Event()
         self.server.old_question_requests = 0
@@ -558,7 +628,8 @@ class DesktopFlow(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report.count(("log", "Pair selection · visible change verified.")), 2)
         self.assertEqual([value["percent"] for kind, value in report if kind == "progress"], [30, 100])
         self.assertEqual([kwargs["reasoning_effort"] for _, kwargs in self.server.match_requests],
-                         ["low", "low", "xhigh", "low", "low"])
+                         ["low", "low", "xhigh", "xhigh", "low", "low"])
+        self.assertNotIn(("state", "login"), events)
         recovered, _ = self.server.match_requests[1]
         self.assertIn("Drag had no effect", recovered["recovery"]["try"])
         self.assertIn("category", [item.get("matchSide") for item in recovered["areas"][0]["controls"]])
@@ -571,9 +642,21 @@ class DesktopFlow(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(events[-1], ("state", "done"), events)
         requests = self.server.reasoning_requests
         self.assertEqual([kwargs["reasoning_effort"] for _, kwargs in requests],
-                         ["off", "low", "low", "xhigh", "low"])
-        self.assertEqual(requests[3][0]["answerReview"]["feedback"], ["réponse incorrecte."])
-        self.assertNotIn("answerReview", requests[4][0])
+                         ["off", "low", "low", "xhigh", "xhigh", "low"])
+        self.assertEqual(requests[4][0]["answerReview"]["feedback"], ["réponse incorrecte."])
+        self.assertNotIn("answerReview", requests[5][0])
+
+    async def test_deep_review_can_correct_a_selected_answer_before_submission(self):
+        events = []
+        self.server.correct_on_review = True
+        mission = config.Mission("Relecture", self.address + "/raisonnement", mode="auto", max_steps=9)
+        session = Session(mission, lambda _, kind, value: events.append((kind, value)) if kind != "preview" else None)
+        await asyncio.wait_for(session.run(self.settings, False), 45)
+        self.assertEqual(events[-1], ("state", "done"), events)
+        requests = self.server.reasoning_requests
+        self.assertEqual([kwargs["reasoning_effort"] for _, kwargs in requests], ["off", "low", "low", "xhigh", "low"])
+        self.assertIn("before submitting", requests[3][0]["answerReview"]["reason"])
+        self.assertFalse(any("Réponse incorrecte." in area["text"] for data, _ in requests for area in data["areas"]))
 
     async def test_submission_confirmation_and_stale_chrome_session_recover_in_place(self):
         events = []
@@ -597,24 +680,145 @@ class DesktopFlow(unittest.IsolatedAsyncioTestCase):
             await asyncio.wait_for(session.run(self.settings, False), 50)
         self.assertEqual(events[-1], ("state", "done"), events)
         self.assertIn(("log", "Confirmed the quiz submission in Chrome."), events)
-        self.assertIn(("log", "Chrome recovered · rereading the current tab."), events)
+        self.assertIn(("log", "Chrome recovered · read the current quiz tab."), events)
         self.assertNotIn(("state", "login"), events)
+
+    async def test_quiz_recovers_by_reloading_same_tab_after_runtime_stops_responding(self):
+        events = []
+        reloads = []
+        confirmations = 0
+        screenshot_stale = False
+        harness = Chrome.harness
+        frame_origin = f"http://localhost:{self.server.server_port}"
+        quiz_url = self.address + "/reload-quiz-frame#course"
+
+        async def unstable(chrome, request, **kwargs):
+            nonlocal confirmations, screenshot_stale
+            method = request.get("method")
+            if method == "Runtime.evaluate" and confirmations and not reloads:
+                if f'{frame_origin}/reload-quiz"' in request["params"]["expression"]:
+                    if screenshot_stale:
+                        raise TimeoutError("Injected Runtime.evaluate timeout after submission")
+                    if request["params"]["returnByValue"]:
+                        screenshot_stale = True
+                        return {"result": {"result": {"type": "object", "subtype": "null", "value": None}}}
+            reply = await harness(chrome, request, **kwargs)
+            if method == "Page.handleJavaScriptDialog":
+                confirmations += 1
+            elif method == "Page.navigate" and request["params"].get("transitionType") == "reload":
+                reloads.append(request["params"]["url"])
+            return reply
+
+        mission = config.Mission("Relance", quiz_url, mode="goal",
+                                 goal="Terminer le test de rechargement", extra_sites=frame_origin)
+        session = Session(mission, lambda _, kind, value: events.append((kind, value)) if kind != "preview" else None)
+        with patch.object(Chrome, "harness", unstable):
+            await asyncio.wait_for(session.run(self.settings, False), 60)
+        self.assertEqual(events[-1], ("state", "done"), events)
+        self.assertEqual(confirmations, 1)
+        self.assertEqual(reloads, [quiz_url])
+        self.assertNotIn(("state", "login"), events)
+        timeout = ("warning", "Chrome could not complete Runtime.evaluate · timed out.")
+        reload_log = ("log", "Chrome still cannot read the quiz. Attempting to reload the same tab.")
+        recovered = ("log", "Chrome recovered · read the current quiz tab.")
+        self.assertIn(("warning", "The page changed while taking the screenshot."), events)
+        self.assertGreaterEqual(events.count(timeout), 2, events)
+        self.assertEqual(events.count(recovered), 1)
+        self.assertLess(events.index(reload_log), events.index(recovered))
+        # A second incident cannot reload the browser again during the same run.
+        self.assertFalse(await session.recover_chrome(None, CHROME_RECOVERY_LIMIT, None, unreadable=True))
+
+    async def test_recovery_keeps_unsent_selections_in_the_quiz(self):
+        mission = config.Mission("Sélections", self.address + "/cases", mode="goal")
+        session = Session(mission, lambda *_: None)
+        page = Tab(None, "quiz-tab", mission.url)
+        session.draft_tab = page.target
+        with patch.object(session, "active_page", side_effect=AssertionError("The quiz should stay open")):
+            self.assertFalse(await session.recover_chrome(None, CHROME_RECOVERY_LIMIT, page, unreadable=True))
+        self.assertFalse(session.reload_attempted)
+
+    async def test_verification_timeouts_do_not_reload_a_readable_quiz(self):
+        events = []
+        timeouts = {f"Question de stabilité {i}": 0 for i in (2, 4, 6)}
+        changed = Observation.changed
+        reloads = []
+        reload_tab = Tab.reload_for_recovery
+
+        async def unstable(observation, *, effect=False):
+            for _, _, data in observation.readings.values():
+                question = data["text"].splitlines()[0] if data["text"] else ""
+                if question in timeouts and timeouts[question] < CHROME_RECOVERY_LIMIT:
+                    timeouts[question] += 1
+                    raise BrowserError("Injected timeout verifying an already readable question.")
+            return await changed(observation, effect=effect)
+
+        async def track_reload(page, can_continue):
+            reloads.append(page.url)
+            return await reload_tab(page, can_continue)
+
+        mission = config.Mission("Stabilité", self.address + "/successive-questions", mode="goal",
+                                 goal="Terminer les six questions")
+        session = Session(mission, lambda _, kind, value: events.append((kind, value)) if kind != "preview" else None)
+        with (patch.object(Observation, "changed", unstable),
+              patch.object(Tab, "reload_for_recovery", track_reload)):
+            await asyncio.wait_for(session.run(self.settings, False), 90)
+        self.assertEqual(events[-1], ("state", "done"), events)
+        self.assertEqual(list(timeouts.values()), [CHROME_RECOVERY_LIMIT] * 3)
+        self.assertEqual(reloads, [])
+        self.assertIs(self.server.clipped_choice_in_view, False)
+        self.assertNotIn(("state", "login"), events)
+
+    async def test_recovery_reload_does_not_repeat_a_post_submission(self):
+        address = self.address + "/reload-post"
+        context = await Chrome.open(config.DATA_DIR / "post-profile", headless=True)
+        try:
+            page = await context.initial_tab()
+            await page.goto(address)
+            page = Tab(context, page.target, address)
+            loader = await page.document_id()
+            await page.command("Runtime.evaluate", {"expression": "document.querySelector('form').submit()"})
+            async with asyncio.timeout(5):
+                while await page.document_id() == loader:
+                    await asyncio.sleep(0.1)
+            self.assertEqual(self.server.post_submissions, [b"answer=test"])
+            posted = await page.document_id()
+            await page.reload_for_recovery(lambda: True)
+            self.assertNotEqual(await page.document_id(), posted)
+            self.assertEqual(self.server.post_submissions, [b"answer=test"])
+        finally:
+            await context.close()
 
     async def test_continue_automation_recovers_when_the_open_quiz_cannot_be_read(self):
         events = []
         mission = config.Mission("Reprise", self.address + "/cases", mode="auto", max_steps=8)
-        session = Session(mission, lambda _, kind, value: events.append((kind, value)) if kind != "preview" else None)
+        session = Session(mission, lambda _, kind, value: events.append((kind, value)) if kind not in {"preview", "browser"} else None)
         inspect = session.inspect_credentials
+        refresh_sessions = Chrome.refresh_sessions
+        reload_tab = Tab.reload_for_recovery
         attempts = 0
+        refreshes = []
+        reloads = []
 
         async def flaky(page):
             nonlocal attempts
             attempts += 1
-            if attempts == 1:
+            if attempts <= CHROME_RECOVERY_LIMIT:
                 raise BrowserError("Chrome could not read the open quiz.")
             await inspect(page)
 
-        with patch.object(session, "inspect_credentials", flaky):
+        async def flaky_refresh(chrome, *, reconnect=False):
+            refreshes.append(reconnect)
+            if not reconnect:
+                raise BrowserError("The first refresh failed.")
+            await refresh_sessions(chrome, reconnect=True)
+
+        async def track_reload(page, can_continue):
+            reloads.append(page.target)
+            return await reload_tab(page, can_continue)
+
+        with (patch.object(session, "inspect_credentials", flaky),
+              patch.object(Chrome, "refresh_sessions", flaky_refresh),
+              patch.object(Tab, "reload_for_recovery", track_reload)):
             task = asyncio.create_task(session.run(self.settings, True))
             try:
                 async with asyncio.timeout(45):
@@ -628,8 +832,10 @@ class DesktopFlow(unittest.IsolatedAsyncioTestCase):
                     task.cancel()
                     await task
         self.assertEqual(events[-1], ("state", "done"), events)
-        self.assertEqual(attempts, 2)
-        self.assertIn(("log", "Refreshing the Chrome connection before resuming the open quiz."), events)
+        self.assertEqual(attempts, CHROME_RECOVERY_LIMIT + 1)
+        self.assertEqual(refreshes, [False, True])
+        self.assertEqual(reloads, [session.target])
+        self.assertIn(("log", "Chrome still cannot read the quiz. Attempting to reload the same tab."), events)
 
     async def test_offscreen_matching_batch_and_live_ai(self):
         events = []
@@ -645,6 +851,21 @@ class DesktopFlow(unittest.IsolatedAsyncioTestCase):
                             for kind, value in events))
         self.assertTrue(any(kind == "turn" and value["answer"] == "Fruits → Pomme, Légumes → Carotte"
                             for kind, value in events))
+
+    async def test_firefox_continues_in_embedded_quiz_frames(self):
+        if not firefox_executable():
+            self.skipTest("Firefox is not available")
+        with patch.dict(os.environ, {"CQMASTER_BROWSER": "firefox"}):
+            await self.test_offscreen_matching_batch_and_live_ai()
+            self.server.batch_requests.clear()
+            events = []
+            mission = config.Mission("Confirmation Firefox", self.address + "/soumettre-iframe", max_steps=8,
+                                     extra_sites=f"http://localhost:{self.server.server_port}")
+            session = Session(mission, lambda _, kind, value: events.append((kind, value)) if kind != "preview" else None)
+            await asyncio.wait_for(session.run(self.settings, False), 45)
+        self.assertIn(("log", "Firefox connected via WebDriver BiDi · uBlock Origin loaded."), events)
+        self.assertIn(("log", "Confirmed the quiz submission in Firefox."), events)
+        self.assertEqual(events[-1], ("state", "done"), events)
 
     async def test_checkbox_accepts_trusted_click_on_label_and_reads_final_score(self):
         events = []

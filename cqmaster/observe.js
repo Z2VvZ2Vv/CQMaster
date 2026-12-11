@@ -1,4 +1,4 @@
-() => {
+(comparisonOnly = false) => {
     const roots = [document];
     for (const root of roots) {
         for (const node of root.querySelectorAll('*')) {
@@ -120,16 +120,18 @@
         const side = el.closest('a[href],label') || ["checkbox", "radio", "select"].includes(kind) ||
             /^(valider|soumettre|submit|confirmer)\b/i.test(label)
             ? null : matchSide(box);
-        const quizControl = side || drag || drop || ["select", "radio", "checkbox", "option", "combobox"].includes(kind);
+        const submit = el.matches('button[type=submit],input[type=submit],input[type=image]') ||
+            (el.tagName === "BUTTON" && el.type === "submit" && el.form);
+        const quizControl = drag || drop || ["select", "radio", "checkbox", "option", "combobox", "switch"].includes(kind);
+        const priority = (onScreen ? 2 : 0) + (side ? 8 : quizControl ? 4 : Number(Boolean(submit)));
         candidates.push({el, active, onScreen, label: side ? choiceLabel(el) || label : label, kind, drag, drop, side,
-            priority: side ? 5 : (onScreen ? 2 : 0) + (quizControl ? 1 : 0)});
+            submit, priority});
     }
     candidates.sort((a, b) => b.priority - a.priority);
-    for (const {el, active, onScreen, label, kind, drag, drop, side} of candidates.slice(0, 85)) {
+    for (const {el, active, onScreen, label, kind, drag, drop, side, submit} of candidates.slice(0, 85)) {
         const item = {label, kind, visible: onScreen};
         if (side) item.matchSide = side;
-        if (el.matches('button[type=submit],input[type=submit],input[type=image]') ||
-            (el.tagName === "BUTTON" && el.type === "submit" && el.form)) item.submit = true;
+        if (submit) item.submit = true;
         if (drag) item.draggable = true;
         if (drop) item.dropTarget = true;
         const state = el.getAttribute("aria-checked") ?? el.getAttribute("aria-selected")
@@ -150,6 +152,15 @@
         controls.push({...item, href: link?.href || ""});
         elements.push({active, control: el});
     }
+    const displayedValues = all(
+        'textarea[readonly],textarea:disabled,input[type=text][readonly],input[type=text]:disabled'
+    ).filter(el => visible(el) && !el.closest('[aria-hidden=true],[inert]'))
+        .map(el => compact(el.value, 700)).filter(Boolean);
+    const images = all('img').filter(el => visible(el) && el.width >= 160 && el.height >= 100)
+        .map(el => el.currentSrc || el.src).slice(0, 12);
+    const text = [body.trim().slice(0, 6500), ...displayedValues].join("\n").slice(0, 8500);
+    if (comparisonOnly) return {data: {auth, controls, images, text}};
+
     const root = document.scrollingElement;
     const scrollElements = [];
     const scrollRegions = [];
@@ -164,10 +175,6 @@
             position: Math.round(el.scrollTop), remaining: Math.round(el.scrollHeight - el.clientHeight - el.scrollTop),
             choices});
     }
-    const displayedValues = all(
-        'textarea[readonly],textarea:disabled,input[type=text][readonly],input[type=text]:disabled'
-    ).filter(el => visible(el) && !el.closest('[aria-hidden=true],[inert]'))
-        .map(el => compact(el.value, 700)).filter(Boolean);
     const progress = all('progress,[role=progressbar]').filter(visible)
         .slice(0, 16).map(el => ({
             label: name(el), value: el.getAttribute("aria-valuetext") || el.getAttribute("aria-valuenow") ||
@@ -186,10 +193,7 @@
         data: {auth, controls, matching: Boolean(columns), progress, scrollRegions, feedback,
             headings: all('h1,h2,h3,h4,legend,[role=heading]').filter(visible)
                 .map(el => name(el)).slice(0, 60),
-            images: all('img').filter(el => visible(el) && el.width >= 160 && el.height >= 100)
-                .map(el => el.currentSrc || el.src).slice(0, 12),
-            text: [body.trim().slice(0, 6500),
-            ...displayedValues].join("\n").slice(0, 8500),
+            images, text,
             scroll: Math.round(root?.scrollTop || 0), title: compact(document.title, 160)},
     };
 }

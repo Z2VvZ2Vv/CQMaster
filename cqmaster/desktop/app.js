@@ -2,7 +2,7 @@
 
 const $ = (id) => document.getElementById(id);
 const states = {
-  idle: "Ready", opening: "Opening Chrome", login: "Waiting for you",
+  idle: "Ready", opening: "Opening browser", login: "Waiting for you",
   running: "Running", paused: "Manual control", stopping: "Stopping",
   stopped: "Stopped", done: "Completed", blocked: "Needs attention",
 };
@@ -13,6 +13,7 @@ const missionForm = $("mission-form");
 const settingsForm = $("settings-form");
 const surface = $("chrome-surface");
 let view = "sessions";
+let browserName = "Browser";
 let selected = null;
 let editing = null;
 let hadKey = false;
@@ -159,19 +160,19 @@ function actionButton(command, label, glyph, kind = "secondary") {
 }
 
 function renderActions(mission) {
-  const key = mission.id + ":" + mission.state;
+  const key = mission.id + ":" + mission.state + ":" + browserName;
   if (key === lastActions) return;
   lastActions = key;
   const state = mission.state;
   const actions = [];
   if (!activeStates.has(state)) {
     actions.push(actionButton("edit", "Edit", "E70F"));
-    actions.push(actionButton("login", "Open Chrome", "E8D7"));
+    actions.push(actionButton("login", `Open ${browserName}`, "E8D7"));
     actions.push(actionButton("start", ["stopped", "blocked"].includes(state) ? "Resume" : "Start", "E768", "primary"));
   } else {
     if (state !== "stopping") actions.push(actionButton("stop", "Stop", "E71A"));
     if (state === "login") actions.push(actionButton("lock", "Continue automation", "E768", "primary"));
-    if (state === "running") actions.push(actionButton("pause", "Control Chrome", "E769", "primary"));
+    if (state === "running") actions.push(actionButton("pause", `Control ${browserName}`, "E769", "primary"));
     if (state === "paused") actions.push(actionButton("resume", "Resume automation", "E768", "primary"));
   }
   $("actions").replaceChildren(...actions);
@@ -319,7 +320,7 @@ function renderSession(mission, detail, ai) {
     $("preview-empty").hidden = Boolean(detail.image);
   }
   renderChrome(mission, detail);
-  text("preview-hint", activeStates.has(mission.state) ? "Waiting for the Chrome page…" : "Start or open Chrome.");
+  text("preview-hint", activeStates.has(mission.state) ? `Waiting for ${browserName}…` : `Start or open ${browserName}.`);
   renderTurns(mission, detail.turns);
   renderLog("journal", mission.id, detail.logs, "Session events will appear here after you start.", (row) => row.area);
 }
@@ -334,6 +335,8 @@ async function refresh() {
     sessions = data.sessions;
     settings = data.settings;
     goals = data.goals;
+    browserName = data.browserName || "Browser";
+    text("browser-name", browserName);
     if (!session() && sessions.length) {
       selected = sessions[0].id;
       clearPreview();
@@ -374,7 +377,7 @@ function showMission(mission) {
   $("clear-credentials").hidden = !mission?.hasCredentials;
   text("credential-status", mission?.hasCredentials ?
     "Credentials are saved on this PC. Enter both values to replace them. You can edit the sign-in address separately." :
-    "Saved credentials can fill a sign-in form from the Chrome panel.");
+    "Saved credentials can fill a sign-in form from the browser panel.");
   text("mission-heading", editing ? "Edit session" : "New session");
   text("mission-submit", editing ? "Save session" : "Create session");
   $("delete-mission").hidden = !editing;
@@ -417,7 +420,7 @@ document.addEventListener("click", (event) => {
 $("home").addEventListener("click", showSessions);
 $("expand-chrome").addEventListener("click", () => {
   const expanded = $("session-view").classList.toggle("browser-expanded");
-  const label = expanded ? "Restore Chrome panel" : "Expand Chrome panel";
+  const label = expanded ? "Restore browser panel" : "Expand browser panel";
   $("expand-chrome").setAttribute("aria-label", label);
   $("expand-chrome").setAttribute("aria-pressed", String(expanded));
   $("expand-chrome").title = label;
@@ -434,7 +437,7 @@ function sendBrowser(action) {
       if (selected === id && browser?.token === token)
         status("browser-input-status", result.error || "", "error");
     } catch {
-      if (selected === id) status("browser-input-status", "Could not send input to Chrome.", "error");
+      if (selected === id) status("browser-input-status", `Could not send input to ${browserName}.`, "error");
     }
   });
 }
