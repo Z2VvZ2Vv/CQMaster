@@ -86,6 +86,7 @@
                 <button class="icon-button" type="button" data-browser="reload" aria-label="Reload page" title="Reload page"><span class="glyph" aria-hidden="true">&#xE72C;</span></button>
                 <button class="icon-button" type="button" data-browser="home" aria-label="Open quiz address" title="Open quiz address"><span class="glyph" aria-hidden="true">&#xE80F;</span></button>
                 <select id="chrome-tab" aria-label="Chrome tab"></select>
+                <button class="button secondary" id="fill-credentials" type="button" data-browser="credentials" hidden>Fill saved sign-in</button>
               </div>
               <div class="viewport" id="chrome-surface" tabindex="-1" aria-label="Interactive Chrome page" aria-describedby="browser-keys">
                 <img id="preview" draggable="false" alt="Latest screenshot of the Chrome session" hidden>
@@ -108,12 +109,16 @@
                   <p id="progress-basis" class="progress-basis" hidden></p>
                 </div>
               </section>
-              <section class="card journal-card" aria-labelledby="journal-title">
-                <header class="card-head"><h2 id="journal-title"><span class="glyph" aria-hidden="true">&#xE9D9;</span>Session log</h2></header>
-                <div class="journal" id="journal" role="log" tabindex="0" aria-labelledby="journal-title"></div>
-              </section>
             </div>
           </div>
+          <section class="card session-feed" aria-labelledby="ai-live-title">
+            <header class="card-head"><h2 id="ai-live-title">Live AI responses</h2></header>
+            <div class="journal ai-turns" id="ai-turns" tabindex="0" aria-labelledby="ai-live-title"></div>
+          </section>
+          <details class="card session-feed advanced-logs">
+            <summary id="journal-title">Advanced logs</summary>
+            <div class="journal" id="journal" role="log" tabindex="0" aria-labelledby="journal-title"></div>
+          </details>
         </section>
 
         <section class="activity-view" id="activity-view" hidden>
@@ -149,14 +154,6 @@
                 <label class="field"><span>Model ID</span><input id="model" name="model" list="models" spellcheck="false" autocomplete="off" required><datalist id="models"></datalist></label>
                 <button class="button secondary" type="button" id="detect">Discover models</button>
               </div>
-              <label class="field parallel-field"><span>Reasoning effort</span>
-                <select id="reasoning-effort" name="reasoning_effort">
-                  <option value="none">Off</option>
-                  <option value="low">Low</option>
-                  <option value="high">High</option>
-                  <option value="xhigh" selected>Extra high (xhigh)</option>
-                </select>
-              </label>
               <label class="field parallel-field"><span>Simultaneous AI requests</span><input id="parallel-requests" name="parallel_requests" type="number" min="1" max="8" required><small>Extra requests wait in the local queue.</small></label>
               <p class="form-status" id="settings-status" role="status" hidden></p>
             </div>
@@ -192,6 +189,14 @@
           <span class="duration-input"><input name="answer_delay" type="number" min="0" max="300" step="1" value="0" required aria-describedby="answer-delay-help"><span>seconds</span></span>
           <small id="answer-delay-help">Use 0 for immediate validation.</small>
         </label>
+        <details id="session-credentials" class="advanced">
+          <summary>Sign-in credentials</summary>
+          <p id="credential-status" class="step-setting-help"></p>
+          <label class="field"><span>Sign-in address <small>Defaults to the course address</small></span><input name="login_origin" autocomplete="off" spellcheck="false" placeholder="https://"></label>
+          <label class="field"><span>Username</span><input name="login_username" maxlength="1024" autocomplete="off"></label>
+          <label class="field"><span>Password</span><input name="login_password" type="password" maxlength="1024" autocomplete="off"></label>
+          <label id="clear-credentials" hidden><input name="remove_credentials" type="checkbox"> Remove saved credentials</label>
+        </details>
         <details id="advanced" class="advanced">
           <summary>Advanced options</summary>
           <label class="field" id="step-setting"><span>Maximum steps</span><input name="max_steps" type="number" min="1" max="1000" aria-describedby="step-setting-help" required></label>

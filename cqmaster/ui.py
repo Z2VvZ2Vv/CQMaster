@@ -14,8 +14,10 @@ from time import monotonic
 from urllib.parse import urlsplit
 
 import webview
+from pywintypes import error as WindowsError
 
-from .config import DATA_DIR, GOALS, MAX_ANSWER_DELAY, REASONING_LEVELS, Mission, Settings, load_config, save_config, web_url
+from .config import DATA_DIR, GOALS, MAX_ANSWER_DELAY, Mission, Settings, load_config, origin, save_config, web_url
+from .login import protect
 from .model import ModelError
 from .runtime import Runtime
 
@@ -30,7 +32,7 @@ def valid_browser_input(action):
     if not isinstance(action, dict):
         return False
     command = action.get("type")
-    if command in ("home", "back", "forward", "reload"):
+    if command in ("home", "back", "forward", "reload", "credentials"):
         return True
     if command == "tab":
         return isinstance(action.get("target"), str) and len(action["target"]) <= 64
@@ -55,6 +57,7 @@ class Desktop:
         self._lock = RLock()
         self._states = defaultdict(lambda: "idle")
         self._logs = defaultdict(lambda: deque(maxlen=150))
+        self._turns = defaultdict(lambda: deque(maxlen=12))
         self._steps = {}
         self._progress = {}
         self._images = {}
@@ -70,6 +73,12 @@ class Desktop:
         with self._lock:
             if kind == "state":
                 self._states[session] = value
+            elif kind == "turn":
+                turns = self._turns[session]
+                if turns and turns[-1]["step"] == value["step"]:
+                    turns[-1] = value
+                else:
+                    turns.append(value)
             elif kind in {"log", "ai", "note", "warning", "error"}:
                 level, message = value if kind == "ai" else (kind if kind in {"warning", "error"} else "info", value)
                 area = "AI" if kind in {"ai", "note"} else "Session"
@@ -105,15 +114,18 @@ class Desktop:
             sessions = []
             for mission in self._missions:
                 status = self._states[mission.id]
-                sessions.append({**asdict(mission), "state": status, "host": urlsplit(mission.url).netloc})
+                public = asdict(mission)
+                public.pop("login_secret")
+                sessions.append({**public, "state": status, "host": urlsplit(mission.url).netloc,
+                                 "hasCredentials": bool(mission.login_secret)})
             version, content = self._images.get(selected, (0, None))
-            detail = {"logs": list(self._logs.get(selected, ())), "step": self._steps.get(selected),
+            detail = {"logs": list(self._logs.get(selected, ())), "turns": list(self._turns.get(selected, ())),
+                      "step": self._steps.get(selected),
                       "progress": self._progress.get(selected), "phase": self._phases.get(selected),
                       "imageId": version, "browser": self._browser.get(selected),
                       "submitIn": self._countdown.get(selected), "intervention": self._intervention.get(selected)}
             values = {"api": self._settings.api, "model": self._settings.model,
-                      "hasKey": bool(self._settings.api_key), "parallelRequests": self._settings.parallel_requests,
-                      "reasoningEffort": self._settings.reasoning_effort}
+                      "hasKey": bool(self._settings.api_key), "parallelRequests": self._settings.parallel_requests}
             queue = {**self._queue, "now": monotonic()}
             if activity:
                 queue["logs"] = list(self._ai_log)
@@ -158,6 +170,22 @@ class Desktop:
                     raise ValueError("The goal must contain at most 2,500 characters.")
                 values = {"name": name, "url": address, "mode": mode, "goal": goal,
                           "max_steps": limit, "extra_sites": sites, "answer_delay": delay}
+                username = data.get("login_username", "").strip()
+                password = data.get("login_password", "")
+                if username or password:
+                    if not username or not password or max(len(username), len(password)) > 1024:
+                        raise ValueError("Enter both a username and a password, up to 1,024 characters each.")
+                    login_url = web_url(data.get("login_origin", "").strip() or address)
+                    if origin(login_url)[0] != "https" and origin(login_url)[1] not in {"localhost", "127.0.0.1", "::1"}:
+                        raise ValueError("Use an HTTPS address for the sign-in site.")
+                    parts = urlsplit(login_url)
+                    try:
+                        secret = protect(username, password)
+                    except (OSError, WindowsError):
+                        return {"error": "Windows could not encrypt these credentials."}
+                    values.update(login_origin=f"{parts.scheme}://{parts.netloc}", login_secret=secret)
+                elif data.get("remove_credentials") == "on":
+                    values.update(login_origin="", login_secret="")
                 mission = replace(current, **values) if current else Mission(**values)
             except (ValueError, KeyError, TypeError) as exc:
                 return {"error": str(exc)}
@@ -193,7 +221,7 @@ class Desktop:
             result = self._save(self._settings, remaining)
             if result:
                 return result
-            for state in (self._states, self._logs, self._steps, self._progress, self._images, self._phases,
+            for state in (self._states, self._logs, self._turns, self._steps, self._progress, self._images, self._phases,
                           self._browser, self._countdown, self._intervention):
                 state.pop(mission.id, None)
             self._ai_log = deque((row for row in self._ai_log if row["owner"] != mission.id),
@@ -217,17 +245,13 @@ class Desktop:
             if not key and data.get("keepKey") and address == self._settings.api:
                 key = self._settings.api_key
             limit = data.get("parallel_requests", self._settings.parallel_requests)
-            effort = data.get("reasoning_effort", self._settings.reasoning_effort)
         try:
             limit = int(limit)
         except (ValueError, TypeError):
             limit = 0
         if not 1 <= limit <= 8:
             raise ValueError("Choose between 1 and 8 simultaneous AI requests.")
-        if effort not in REASONING_LEVELS:
-            raise ValueError("Choose a supported reasoning level.")
-        settings = Settings(api=address, model=data["model"].strip(), api_key=key, parallel_requests=limit,
-                            reasoning_effort=effort)
+        settings = Settings(api=address, model=data["model"].strip(), api_key=key, parallel_requests=limit)
         _ = settings.base
         return settings
 
@@ -266,6 +290,7 @@ class Desktop:
                     return {}
                 self._states[selected] = "opening"
                 self._steps.pop(selected, None)
+                self._turns.pop(selected, None)
                 self._runtime.start(mission, self._settings, manual=command == "login")
             elif command == "stop" and state in BUSY - {"stopping"}:
                 self._states[selected] = "stopping"

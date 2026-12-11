@@ -1,6 +1,10 @@
 @echo off
 setlocal
 cd /d "%~dp0"
+if exist "%~dp0dist\CQMaster.exe" (
+    start "" "%~dp0dist\CQMaster.exe"
+    exit /b 0
+)
 if exist "%~dp0dist\CQMaster\CQMaster.exe" (
     start "" "%~dp0dist\CQMaster\CQMaster.exe"
     exit /b 0
@@ -14,7 +18,7 @@ if not exist ".venv\Scripts\pythonw.exe" (
     )
     if errorlevel 1 goto failed
 )
-".venv\Scripts\python.exe" -c "from browser_use.browser import BrowserSession; import webview, httpx, PIL" >nul 2>nul
+".venv\Scripts\python.exe" -c "from importlib.metadata import version; assert version('browser-use') == '0.12.5'; import webview, httpx, PIL, win32crypt" >nul 2>nul
 if errorlevel 1 (
     echo Installing CQMaster dependencies...
     ".venv\Scripts\python.exe" -m pip install --disable-pip-version-check -r requirements.txt

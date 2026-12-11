@@ -3,3 +3,4 @@ portalocker>=4,<5
 httpx>=0.28,<1
 Pillow>=11,<13
 pywebview>=6,<7
+pywin32>=306; sys_platform == "win32"

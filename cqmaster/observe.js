@@ -4,6 +4,12 @@
         const box = el.getBoundingClientRect();
         return box.width > 0 && box.height > 0 && getComputedStyle(el).visibility === "visible";
     };
+    const hit = (el, box) => {
+        const left = Math.max(0, box.left), right = Math.min(innerWidth, box.right);
+        const top = Math.max(0, box.top), bottom = Math.min(innerHeight, box.bottom);
+        return left < right && top < bottom && el.contains(document.elementFromPoint(
+            (left + right) / 2, (top + bottom) / 2));
+    };
     const labels = (el) => Array.from(el.labels || []).map(label => label.innerText).join(" ");
     const named = (el) => (el.getAttribute("aria-labelledby") || "").split(/\s+/)
         .map(id => document.getElementById(id)?.innerText || "").join(" ").trim();
@@ -12,7 +18,7 @@
         || el.getAttribute("title") || el.innerText || el.getAttribute("alt")
         || el.getAttribute("placeholder") || "", 230);
     const auth = Array.from(document.querySelectorAll(
-        'input[type=password],input[autocomplete~=username],input[autocomplete~=one-time-code],' +
+        'input[type=password],input[autocomplete~=username],input[autocomplete~=current-password],input[autocomplete~=one-time-code],' +
         'iframe[src*="/recaptcha/api2/bframe"],' +
         'iframe[src*="hcaptcha"][title*="challenge"],iframe[src*="turnstile"][title*="challenge"]'
     )).some(visible);
@@ -22,14 +28,15 @@
         '[draggable=true],[aria-grabbed],[aria-dropeffect],[role=listitem],[role=listbox],[data-drop-target],' +
         '[onclick],[tabindex]:not([tabindex="-1"])';
     const body = document.body?.innerText || "";
-    const matching = /cat[ée]gor(?:ies|y)/i.test(body) && /possibilit(?:[ée]s|ies|y)/i.test(body);
+    const categoryCaption = /^(?:cat[ée]gor(?:ies|y))\s*[:：]?$/i;
+    const possibilityCaption = /^(?:possibilit(?:[ée]s|ies|y)|options|choices|choix)\s*[:：]?$/i;
     const center = (box) => (box.left + box.right) / 2;
     let columns = null;
-    if (matching) {
+    if (/cat[ée]gor(?:ies|y)/i.test(body)) {
         const captions = Array.from(document.querySelectorAll('h1,h2,h3,h4,h5,h6,legend,th,[role=heading],span,div,strong,p'))
-            .filter(el => el.childElementCount === 0 && visible(el));
-        const category = captions.find(el => /^cat[ée]gor(?:ies|y)\s*:?$/i.test(compact(el.textContent, 60)));
-        const possibility = captions.find(el => /^possibilit(?:[ée]s|ies|y)\s*:?$/i.test(compact(el.textContent, 60)));
+            .filter(el => (el.textContent || "").length < 65 && visible(el));
+        const category = captions.find(el => categoryCaption.test(compact(el.textContent, 60)));
+        const possibility = captions.find(el => possibilityCaption.test(compact(el.textContent, 60)));
         if (category && possibility) {
             const first = category.getBoundingClientRect(), second = possibility.getBoundingClientRect();
             const gap = Math.abs(center(first) - center(second));
@@ -47,14 +54,35 @@
         if (Math.min(category, possibility) > columns.gap * 0.48) return null;
         return category < possibility ? "category" : "possibility";
     };
+    const choiceLabel = (el) => {
+        const label = name(el);
+        if (el.hasAttribute("aria-label") || el.hasAttribute("aria-labelledby")) return label;
+        const copy = el.cloneNode(true);
+        for (const chip of copy.querySelectorAll('span,div,[aria-hidden=true]')) {
+            if (!chip.children.length && /^[A-Z]$/.test(chip.textContent.trim())) chip.remove();
+        }
+        return compact(copy.textContent, 230) || label;
+    };
     const elementsToRead = new Set(document.querySelectorAll(selector));
     if (columns) {
-        for (const el of document.querySelectorAll('div,li,span,td')) {
-            if (el.closest(selector) || !matchSide(el.getBoundingClientRect()) || !visible(el) ||
-                getComputedStyle(el).cursor !== "pointer" || !name(el)) continue;
-            const parent = el.parentElement;
-            if (parent && elementsToRead.has(parent)) continue;
-            elementsToRead.add(el);
+        const rows = new Set();
+        for (const el of document.querySelectorAll('div,li,span,td,p')) {
+            const box = el.getBoundingClientRect();
+            const label = choiceLabel(el);
+            if (el.closest(selector) || el.querySelector(selector) || !matchSide(box) || !visible(el) ||
+                !label || /^[A-Z]$/.test(label) || categoryCaption.test(label) || possibilityCaption.test(label)) continue;
+            const style = getComputedStyle(el);
+            if (style.cursor === "pointer" || el.matches("li,td") ||
+                (box.width >= columns.gap * 0.35 && box.height >= 22 &&
+                 (parseFloat(style.borderTopWidth) > 0 || !el.children.length))) rows.add(el);
+        }
+        const labelsByRow = new Map(Array.from(rows, row => [row, choiceLabel(row)]));
+        for (const [row, label] of labelsByRow) {
+            const children = [...row.querySelectorAll('div,li,span,td,p')].filter(el => labelsByRow.has(el));
+            if (children.some(el => labelsByRow.get(el) !== label)) continue;
+            if (Array.from(labelsByRow).some(([parent, parentLabel]) =>
+                parent !== row && parentLabel === label && parent.contains(row))) continue;
+            elementsToRead.add(row);
         }
     }
     const elements = [];
@@ -69,16 +97,18 @@
         const drop = el.hasAttribute("aria-dropeffect") || el.hasAttribute("data-drop-target");
         const label = name(el) || name(active) || (el.tagName === "INPUT" && el.type === "submit" ? "Submit" : "");
         const box = active.getBoundingClientRect();
-        const onScreen = box.top < innerHeight && box.bottom > 0 && box.left < innerWidth && box.right > 0;
+        const onScreen = hit(active, box) || Array.from(el.labels || []).some(label =>
+            hit(label, label.getBoundingClientRect()));
         const kind = el.getAttribute("role") || (el.tagName === "INPUT" ? el.type :
             el.matches(selector) ? el.tagName.toLowerCase() : "button");
         if (!label && !drag && !drop && !["select", "checkbox", "radio"].includes(kind)
             && !el.getAttribute("role")) continue;
-        const side = el.closest('a[href]') || /^(valider|soumettre|submit|confirmer)\b/i.test(label)
+        const side = el.closest('a[href],label') || ["checkbox", "radio", "select"].includes(kind) ||
+            /^(valider|soumettre|submit|confirmer)\b/i.test(label)
             ? null : matchSide(box);
         const quizControl = side || drag || drop || ["select", "radio", "checkbox", "option", "combobox"].includes(kind);
-        candidates.push({el, active, onScreen, label, kind, drag, drop, side,
-            priority: (onScreen ? 2 : 0) + (quizControl ? 1 : 0)});
+        candidates.push({el, active, onScreen, label: side ? choiceLabel(el) || label : label, kind, drag, drop, side,
+            priority: side ? 5 : (onScreen ? 2 : 0) + (quizControl ? 1 : 0)});
     }
     candidates.sort((a, b) => b.priority - a.priority);
     for (const {el, active, onScreen, label, kind, drag, drop, side} of candidates.slice(0, 85)) {
@@ -107,6 +137,19 @@
         elements.push({active, control: el});
     }
     const root = document.scrollingElement;
+    const scrollElements = [];
+    const scrollRegions = [];
+    for (const el of [root, ...document.querySelectorAll('main,section,article,div,aside,[role=region]')]) {
+        if (!el || el.scrollHeight <= el.clientHeight + 8 || !visible(el) ||
+            (el !== root && !/auto|scroll|overlay/.test(getComputedStyle(el).overflowY))) continue;
+        const box = el.getBoundingClientRect();
+        if (el !== root && (box.width < 100 || box.height < 80 || box.bottom <= 0 || box.top >= innerHeight)) continue;
+        const choices = elements.filter(({active}) => el.contains(active)).length;
+        scrollElements.push(el);
+        scrollRegions.push({label: compact(el.getAttribute("aria-label") || el.getAttribute("title"), 80),
+            position: Math.round(el.scrollTop), remaining: Math.round(el.scrollHeight - el.clientHeight - el.scrollTop),
+            choices});
+    }
     const displayedValues = Array.from(document.querySelectorAll(
         'textarea[readonly],textarea:disabled,input[type=text][readonly],input[type=text]:disabled'
     )).filter(el => visible(el) && !el.closest('[aria-hidden=true],[inert]'))
@@ -117,8 +160,13 @@
                 el.getAttribute("value"), max: el.getAttribute("aria-valuemax") || el.getAttribute("max"),
         })).filter(item => item.label && item.value !== null);
     return {
-        elements,
-        data: {auth, controls, matching, progress, text: [body.trim().slice(0, 6500),
+        elements, scrollElements,
+        data: {auth, controls, matching: Boolean(columns), progress, scrollRegions,
+            headings: Array.from(document.querySelectorAll('h1,h2,h3,h4,legend,[role=heading]')).filter(visible)
+                .map(el => name(el)).slice(0, 60),
+            images: Array.from(document.images).filter(el => visible(el) && el.width >= 160 && el.height >= 100)
+                .map(el => el.currentSrc || el.src).slice(0, 12),
+            text: [body.trim().slice(0, 6500),
             ...displayedValues].join("\n").slice(0, 8500),
             scroll: Math.round(root?.scrollTop || 0), title: compact(document.title, 160)},
     };

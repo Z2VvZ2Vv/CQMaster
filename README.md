@@ -4,11 +4,11 @@ CQMaster is a Windows app that runs quizzes in Google Chrome using an OpenAI-com
 
 ## Launch
 
-Double-click `dist\CQMaster\CQMaster.exe`. Keep the `_internal` folder next to the executable. CQMaster uses Microsoft Edge WebView2 for its desktop interface and [Browser Use](https://github.com/browser-use/browser-use) to control the installed Google Chrome. Its light and dark colors follow the Windows app theme.
+Double-click `dist\CQMaster.exe`. CQMaster uses Microsoft Edge WebView2 for its desktop interface and [Browser Use 0.12.5](https://pypi.org/project/browser-use/0.12.5/) to control the installed Google Chrome. CQMaster's own quiz runner selects answers and checks their effect. Its light and dark colors follow the Windows app theme.
 
 To run from source, double-click `CQMaster.cmd`. If the executable is missing, the launcher uses Python 3.11 or later and installs dependencies in `.venv` on first launch.
 
-To share CQMaster with another Windows x64 PC, send `dist\CQMaster-Windows-x64.zip`. Extract the ZIP and open the included `CQMaster.exe`. The portable executable contains its Python and Python.NET files and extracts them when it starts.
+To share CQMaster with another Windows x64 PC, copy `dist\CQMaster.exe`. The executable bundles Python and Python.NET. Google Chrome and the WebView2 Runtime must be installed on the destination PC.
 
 CQMaster loads [uBlock Origin Lite](https://github.com/uBlockOrigin/uBOL-home) before opening the quiz. Lite is the Manifest V3 version for current Chrome. A source installation downloads the official archive from GitHub on first use and verifies its checksum before extracting it into the CQMaster data folder.
 
@@ -18,7 +18,7 @@ Open **Settings**, enter the local API address, and select **Discover models**. 
 
 The default address is `http://pop-os-comfyui.tail917fd3.ts.net:8080`. Windows must be able to reach it over your Tailscale network. CQMaster sends a Chrome screenshot with each decision, so the selected model must accept images.
 
-**Reasoning effort** defaults to **Extra high (xhigh)**. Higher levels can take longer. If the server rejects the selected level, CQMaster reports the fallback in **AI activity**.
+CQMaster starts with reasoning off. After two failed actions in a row or a reported obstacle, it makes one `xhigh` request before offering control in the Chrome panel. Successful actions return the session to fast mode. When the API rejects a reasoning setting, CQMaster records the fallback in **Advanced logs**.
 
 ## Run a quiz
 
@@ -26,21 +26,31 @@ The default address is `http://pop-os-comfyui.tail917fd3.ts.net:8080`. Windows m
 2. Select **Start** to begin automation or **Open Chrome** to use the page manually first. When a sign-in or verification interrupts automation, finish it in the Chrome panel and select **Continue automation** once the quiz is visible. CQMaster continues in the same Chrome session.
 3. Use a separate session for each account. **Control Chrome** pauses automation so you can click, scroll, drag, type, or switch tabs in the panel. **Resume automation** rereads the current page. **Stop** closes that session’s Chrome process.
 
+In **Edit session**, open **Sign-in credentials** to save a username and password. Set the sign-in address if your school or provider uses a separate login site. When Chrome asks you to sign in, select **Fill saved sign-in**, submit the form, and then continue automation. Windows encrypts these credentials for the current Windows user. The model receives quiz observations after sign-in.
+
 Set **Wait before validating an answer** in the session settings to delay automated submissions. CQMaster shows the countdown in the Chrome panel and rereads the question if it changes before validation.
 
 To delete a session, stop it first if it is running, then select **Edit**, **Delete session**, and confirm. CQMaster removes the session and its saved Chrome profile from the PC.
 
-Add extra course addresses in the session’s **Advanced options** if a course spans several origins. CQMaster checks for visible feedback after a click or drop, uses successive clicks for category and possibility exercises, and rereads the question to change strategy after a failed gesture. If the quiz still needs help after several approaches, the page stays open in the Chrome panel.
+Add extra course addresses in the session’s **Advanced options** if a course spans several origins. CQMaster recognizes category and possibility controls inside scrolling quiz panels. It scrolls to the choices, clicks the category and its answer, and verifies a visible change before applying the next pair.
 
 ## Read logs and monitor the model
 
-The **Session log** lists browser startup, sign-in, pause, stop, and model events. **AI activity** shows requests waiting locally, their queue position and wait time, active requests, HTTP status codes, and connection failures. A response such as HTTP 401 shows that the server was reached and rejected access.
+**Live AI responses** shows the answer, a short explanation, and any reasoning text returned by the model server. Updates arrive as the server streams them, or together if the server responds with a single JSON object. Expand **Advanced logs** below the feed to see browser and API events. **AI activity** shows shared queue positions, wait times, HTTP status codes, and connection failures.
 
 CQMaster sends one AI request at a time by default. Change **Simultaneous AI requests** in **Settings** if your server handles more concurrent work. Chrome sessions can run in parallel while they share those request slots.
 
 Configuration, Chrome profiles, and the rotating `CQMaster.log` file are stored in `%LOCALAPPDATA%\CQMaster`. Screenshots, session notes, and the activity lists are kept in memory. Server and model settings apply to new sessions, and changes to the queue limit apply to the current queue.
 
-## Test and build
+## Build the executable on Windows
+
+Install Python 3.11 or newer, open the repository folder in File Explorer, and double-click **Build CQMaster.cmd**. The first build goes online to install dependencies. When the console reports success, find the executable at `dist\CQMaster.exe`.
+
+The script uses the exact Browser Use pin from `requirements.txt`. Browser Use 1.0 replaces the `BrowserSession` API used here and changes the packaging of the browser runner. See the [Browser Use migration guide](https://github.com/browser-use/browser-use/blob/1.0.12/MIGRATING.md).
+
+To bundle uBlock Origin Lite, save the official Chromium ZIP for the version in `cqmaster/chrome.py` as `cqmaster\uBOLite.chromium.zip` before building. With the default build, the app downloads and verifies the archive on first use.
+
+## Test from source
 
 ```powershell
 python -m venv .venv
@@ -48,18 +58,4 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
-The tests use Chrome and a local mock server. They cover checkbox state and quiz scores, separate profiles, both modes, manual sign-in, screenshots, drag and drop, changing questions, pause and stop, and the AI queue.
-
-```powershell
-.\.venv\Scripts\python.exe -m pip install pyinstaller
-.\.venv\Scripts\python.exe -m PyInstaller --noconfirm --clean --windowed --onedir --name CQMaster --icon "cqmaster/desktop/CQMaster.ico" --add-data "cqmaster/observe.js:cqmaster" --add-data "cqmaster/desktop:cqmaster/desktop" --collect-data browser_use --copy-metadata browser-use main.py
-```
-
-Build the shareable ZIP with the single-executable option.
-
-```powershell
-.\.venv\Scripts\python.exe -m PyInstaller --noconfirm --windowed --onefile --name CQMaster --icon "cqmaster/desktop/CQMaster.ico" --add-data "cqmaster/observe.js:cqmaster" --add-data "cqmaster/desktop:cqmaster/desktop" --collect-data browser_use --copy-metadata browser-use --distpath "dist/portable" --workpath "build/portable" main.py
-Compress-Archive -LiteralPath 'dist\portable\CQMaster.exe' -DestinationPath 'dist\CQMaster-Windows-x64.zip' -Force
-```
-
-For packaging with the extension included, download the Chromium ZIP for the version in `cqmaster/chrome.py` from the official releases, name it `uBOLite.chromium.zip` and add it to the PyInstaller command with `--add-data "uBOLite.chromium.zip:cqmaster"`.
+The tests use Chrome and a local mock server. They cover scoring, separate profiles, both quiz modes, sign-in, live responses, matching, drag and drop, changing questions, manual control, and the request queue.

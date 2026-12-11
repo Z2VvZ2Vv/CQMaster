@@ -12,6 +12,7 @@ from urllib.parse import parse_qs, urlsplit
 from cqmaster import config
 from cqmaster.ai_queue import AIQueue
 from cqmaster.model import LocalModel, ModelError
+from cqmaster.login import protect
 from cqmaster.runtime import Runtime, Session
 from cqmaster.ui import Desktop
 
@@ -43,6 +44,7 @@ class Fixture(BaseHTTPRequestHandler):
             self.end_headers()
         elif path == "/sso-sign-in":
             self.reply("""<form style="position:fixed;top:24px;left:40px">
+                <input id="username" type="email" autocomplete="username">
                 <label for="password">Sign in</label>
                 <input id="password" type="password" autofocus>
                 <button>Continue</button>
@@ -90,6 +92,43 @@ class Fixture(BaseHTTPRequestHandler):
                     document.body.innerHTML = '<h1>' + (correct ? 'Toutes les associations sont confirmées'
                         : 'Association incorrecte') + '</h1><p>Gestes de glissement exécutés : ' + drags + '</p>';
                 };
+                </script>""")
+        elif path == "/paires-hors-ecran":
+            self.reply("""<h1>Association dans un panneau</h1>
+                <button aria-expanded="false">Plan du cours</button>
+                <main style="width:630px;height:340px;overflow:auto">
+                  <p>Associez chaque destination à sa catégorie.</p><div style="height:490px"></div>
+                  <div style="display:grid;grid-template-columns:1fr 1fr;gap:32px">
+                    <section><h2><strong>Catégories :</strong></h2>
+                      <article><div class="tile"><span>Fruits</span><span>A</span></div></article>
+                      <article><div class="tile"><span>Légumes</span><span>B</span></div></article>
+                    </section>
+                    <section><h2><strong>Possibilités :</strong></h2>
+                      <article><div class="tile"><span>Carotte</span></div></article>
+                      <article><div class="tile"><span>Pomme</span></div></article>
+                    </section>
+                  </div><button id="submit">Valider</button><output></output>
+                </main>
+                <style>.tile {border:1px solid grey;height:48px;padding:8px} .tile span {margin-right:8px}</style>
+                <script>
+                const categories = [...document.querySelectorAll('section:first-child .tile')];
+                const possibilities = [...document.querySelectorAll('section:last-child .tile')];
+                const chosen = new Map();
+                let selected;
+                for (const tile of categories) tile.onclick = ({isTrusted}) => { if (isTrusted) selected = tile; };
+                for (const tile of possibilities) tile.onclick = ({isTrusted}) => {
+                    if (isTrusted && selected) {
+                        chosen.set(selected, tile);
+                        tile.style.backgroundColor = 'orange';
+                        selected = null;
+                    }
+                };
+                document.querySelector('#submit').onclick = () => {
+                    document.body.innerHTML = chosen.get(categories[0]) === possibilities[1] &&
+                        chosen.get(categories[1]) === possibilities[0] ? '<h1>Associations validées</h1>' : 'Erreur';
+                };
+                const outline = document.querySelector('button');
+                setInterval(() => outline.setAttribute('aria-expanded', outline.getAttribute('aria-expanded') === 'false'), 75);
                 </script>""")
         elif path == "/cases":
             self.reply("""<textarea readonly>Quel nombre est pair ?</textarea>
@@ -209,6 +248,15 @@ class Fixture(BaseHTTPRequestHandler):
         if "Toutes les associations sont confirmées" in text:
             self.server.match_result = text
             action = {"action": "done", "evidence": "Toutes les associations sont confirmées"}
+        elif "Association dans un panneau" in text:
+            self.server.batch_requests.append(data)
+            if len(self.server.batch_requests) == 1:
+                action = {"action": "match", "pairs": [
+                    {"source": find("Fruits")["id"], "destination": find("Pomme")["id"]},
+                    {"source": find("Légumes")["id"], "destination": find("Carotte")["id"]}],
+                    "answer": "Fruits → Pomme, Légumes → Carotte", "note": "La pomme est un fruit."}
+            else:
+                action = click("Valider")
         elif "Association par clics" in text:
             self.server.match_requests.append((data, request.get("chat_template_kwargs")))
             attempt = len(self.server.match_requests)
@@ -217,8 +265,6 @@ class Fixture(BaseHTTPRequestHandler):
                           "progress": {"percent": 100, "basis": "Un résultat encore absent."}}
             elif attempt == 2:
                 action = {"action": "drag", "source": {"x": 85, "y": 155}, "destination": {"x": 290, "y": 155}}
-            elif attempt <= 5:
-                action = {"action": "blocked", "note": "The drag has no effect."}
             elif "Fruits → Pomme" not in text:
                 action = {"action": "drag", "source": find("Fruits")["id"], "destination": find("Pomme")["id"],
                           "progress": {"percent": 30, "basis": "3 modules sur 10 terminés"}}
@@ -268,8 +314,19 @@ class Fixture(BaseHTTPRequestHandler):
                     action["evidence"] = "Parcours terminé · 2 modules validés"
         else:
             action = {"action": "blocked", "note": text}
-        self.reply(json.dumps({"choices": [{"message": {"content": json.dumps(action)}}]}),
-                   kind="application/json")
+        if request.get("stream") and action["action"] == "match":
+            def sse(delta):
+                return "data: " + json.dumps({"choices": [{"delta": delta}]}) + "\n\n"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(sse({"reasoning_content": "Catégories visibles dans le texte."}).encode("utf-8"))
+            self.wfile.flush()
+            time.sleep(0.18)
+            self.wfile.write((sse({"content": json.dumps(action)}) + "data: [DONE]\n\n").encode("utf-8"))
+        else:
+            self.reply(json.dumps({"choices": [{"message": {"content": json.dumps(action)}}]}),
+                       kind="application/json")
 
 
 class SessionDeletion(unittest.TestCase):
@@ -318,6 +375,7 @@ class DesktopFlow(unittest.IsolatedAsyncioTestCase):
         self.server.invalid_evidence = False
         self.server.invalid_evidence_checked = False
         self.server.match_requests = []
+        self.server.batch_requests = []
         self.server.match_result = ""
         self.server.change_question = threading.Event()
         self.server.models_requested = threading.Event()
@@ -375,11 +433,23 @@ class DesktopFlow(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Gestes de glissement exécutés : 1", self.server.match_result)
         self.assertEqual(report.count(("log", "Pair selection · visible change verified.")), 2)
         self.assertEqual([value["percent"] for kind, value in report if kind == "progress"], [30, 100])
-        self.assertTrue(all(kwargs == {"enable_thinking": True, "reasoning_effort": "xhigh"}
-                            for _, kwargs in self.server.match_requests))
+        self.assertEqual([kwargs["reasoning_effort"] for _, kwargs in self.server.match_requests],
+                         ["off", "off", "xhigh", "off", "off"])
         recovered, _ = self.server.match_requests[1]
         self.assertIn("Drag had no effect", recovered["recovery"]["try"])
         self.assertIn("category", [item.get("matchSide") for item in recovered["areas"][0]["controls"]])
+
+    async def test_offscreen_matching_batch_and_live_ai(self):
+        events = []
+        mission = config.Mission("Association", self.address + "/paires-hors-ecran", mode="auto", max_steps=5)
+        session = Session(mission, lambda _, kind, value: events.append((kind, value)) if kind != "preview" else None)
+        await asyncio.wait_for(session.run(self.settings, False), 45)
+        self.assertEqual(events[-1], ("state", "done"), events)
+        self.assertEqual(len(self.server.batch_requests), 2)
+        self.assertTrue(any(kind == "turn" and value["status"] == "Receiving" and value["reasoning"]
+                            for kind, value in events))
+        self.assertTrue(any(kind == "turn" and value["answer"] == "Fruits → Pomme, Légumes → Carotte"
+                            for kind, value in events))
 
     async def test_checkbox_accepts_trusted_click_on_label_and_reads_final_score(self):
         events = []
@@ -472,6 +542,8 @@ class DesktopFlow(unittest.IsolatedAsyncioTestCase):
     async def test_redirect_allows_sign_in_inside_same_chrome_session(self):
         report = []
         job = config.Mission("Sign-in", self.address + "/sso", mode="auto", max_steps=8)
+        job.login_origin = f"http://localhost:{self.server.server_port}"
+        job.login_secret = protect("user@example.test", "demo")
         session = Session(job, lambda _, kind, value: report.append((kind, value)))
         task = asyncio.create_task(session.run(self.settings, False))
         try:
@@ -487,6 +559,8 @@ class DesktopFlow(unittest.IsolatedAsyncioTestCase):
                 while not any(kind == "intervention" and "allowed course" in (value or "") for kind, value in report):
                     await asyncio.sleep(.05)
                 self.assertFalse(self.server.vision_seen.is_set())
+                self.assertEqual(await session.interact(token, {"type": "credentials"}), {})
+                self.assertEqual(page, session.manual_frame[0])
                 location = await page.command("Runtime.evaluate", {
                     "expression": "(() => { const r = document.querySelector('#password').getBoundingClientRect(); "
                                   "return [(r.x + r.width / 2) / innerWidth, (r.y + r.height / 2) / innerHeight]; })()",
@@ -494,14 +568,11 @@ class DesktopFlow(unittest.IsolatedAsyncioTestCase):
                 })
                 x, y = location["result"]["value"]
                 self.assertEqual(await session.interact(token, {"type": "click", "x": x, "y": y}), {})
-                for char in "demo":
-                    self.assertEqual(await session.interact(token, {
-                        "type": "key", "key": char, "code": f"Key{char.upper()}", "modifiers": 0,
-                    }), {})
                 entered = await page.command("Runtime.evaluate", {
-                    "expression": "document.getElementById('password').value.length", "returnByValue": True,
+                    "expression": "[document.getElementById('username').value, document.getElementById('password').value.length]",
+                    "returnByValue": True,
                 })
-                self.assertEqual(entered["result"]["value"], 4)
+                self.assertEqual(entered["result"]["value"], ["user@example.test", 4])
                 self.assertEqual(await session.interact(token, {
                     "type": "key", "key": "Enter", "code": "Enter", "modifiers": 0,
                 }), {})
@@ -509,6 +580,7 @@ class DesktopFlow(unittest.IsolatedAsyncioTestCase):
                     await asyncio.sleep(.05)
                 self.assertIs(session.context, original_context)
                 self.assertIn("error", await session.interact(token, {"type": "reload"}))
+                self.assertIn("error", await session.interact(session.manual_frame[2], {"type": "credentials"}))
                 session.lock.set()
                 await task
             self.assertEqual(report[-1], ("state", "done"))

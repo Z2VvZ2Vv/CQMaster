@@ -2,6 +2,7 @@ import asyncio
 from collections import Counter, deque
 from contextlib import suppress
 from dataclasses import replace
+from importlib.metadata import version
 import json
 import logging
 from math import ceil
@@ -13,12 +14,13 @@ from uuid import uuid4
 from . import config
 from .ai_queue import AIQueue
 from .chrome import BrowserError, BrowserSetupError, Chrome, VIEWPORT
-from .driver import BrowserIntervention, NeedUser, NoVisibleEffect, Observation, picture_changed, readable_url
+from .driver import BrowserIntervention, NeedUser, NoVisibleEffect, Observation, PageChanged, picture_changed, readable_url
+from .login import fill_form
 from .model import InvalidAction, LocalModel, ModelError
 
 
 LOG = logging.getLogger(__name__)
-RECOVERY_LIMIT = 10
+FAST_RECOVERY_LIMIT = 2
 
 
 class Session:
@@ -46,7 +48,7 @@ class Session:
 
     async def open_chrome(self):
         context = await Chrome.open(config.DATA_DIR / "profils" / self.mission.id, headless=True)
-        self.event("log", "Browser Use connected to Chrome · uBlock Origin Lite loaded.")
+        self.event("log", f"Browser Use {version('browser-use')} connected to Chrome · uBlock Origin Lite loaded.")
         return context
 
     async def active_page(self, context):
@@ -145,9 +147,10 @@ class Session:
                     raise NeedUser(f"The quiz site returned HTTP {status}. Open Chrome to check the address.")
                 else:
                     self.event("state", "running")
-                self.event("ai", ("info", f"Model selected · {settings.model} · reasoning {settings.reasoning_effort}"))
+                self.event("ai", ("info", f"Model selected · {settings.model} · automatic reasoning"))
                 async with LocalModel(settings, queue=self.ai_queue, owner=self.mission.id,
-                                      log=lambda level, text: self.event("ai", (level, text))) as model:
+                                      log=lambda level, text: self.event("ai", (level, text)),
+                                      turn=lambda value: self.event("turn", value)) as model:
                     await self.drive(context, model)
                 final_state = "done"
                 self.event("log", "Session completed.")
@@ -230,7 +233,12 @@ class Session:
             if page != frame[0] or await page.document_id() != frame[1]:
                 return {"error": "The Chrome tab changed. Wait for the current page."}
             command = action["type"]
-            if command == "tab":
+            if command == "credentials":
+                error = await fill_form(page, self.mission.login_origin, self.mission.login_secret)
+                if error:
+                    return {"error": error}
+                self.event("log", "Saved credentials filled in Chrome. Submit the sign-in form to continue.")
+            elif command == "tab":
                 target = next((tab for tab in tabs if tab.target == action.get("target")), None)
                 if target is not None:
                     await target.command("Page.bringToFront")
@@ -262,6 +270,7 @@ class Session:
         failed_gestures = deque(maxlen=12)
         rejected_drags = deque(maxlen=12)
         failures = 0
+        read_failures = 0
         retry_note = ""
         step_limit = self.mission.max_steps
         goal_mode = self.mission.mode == "goal"
@@ -287,6 +296,7 @@ class Session:
             action = None
             screen = fingerprint = None
             matching = False
+            deep = False
             try:
                 self.event("phase", "Reading the page")
                 frames = await observation.read()
@@ -295,12 +305,16 @@ class Session:
                 image = await page.screenshot()
                 if not image:
                     raise InvalidAction("The question screenshot is unavailable. Retrying.")
-                if (await self.active_page(context))[0] != page or await observation.changed():
-                    raise InvalidAction("The page changed while taking the screenshot.")
+                if (await self.active_page(context))[0] != page:
+                    raise PageChanged("The page changed while taking the screenshot.")
                 if revision != self.revision:
                     continue
                 self.event("preview", image)
-                self.event("phase", "Analyzing the question")
+                read_failures = 0
+                deep = failures >= FAST_RECOVERY_LIMIT or (not goal_mode and step == step_limit and failures > 0)
+                self.event("phase", "Analyzing with xhigh reasoning" if deep else "Analyzing the question")
+                if deep:
+                    self.event("log", "No progress with the fast model settings · requesting xhigh reasoning.")
                 goal = self.mission.goal or config.GOALS[self.mission.mode]
                 screen = self.signature(frames)
                 matching = any(zone.get("interaction") for zone in frames)
@@ -312,17 +326,19 @@ class Session:
                     context_data["recovery"] = {"attempts": list(attempts), "try": self.recovery_hint(
                         failures, matching, drag_rejected,
                     )}
-                action = await model.decide(context_data, image, retry_note, step=step)
+                action = await model.decide(context_data, image, retry_note, step=step, deep=deep)
                 await self.gate.wait()
                 if revision != self.revision:
                     continue
                 if (await self.active_page(context))[0] != page or await observation.changed():
-                    raise InvalidAction("The question changed during analysis. Reading it again.")
+                    raise PageChanged("The question changed during analysis. Reading it again.")
                 kind = action["action"]
                 note = action.get("note")
                 note = " ".join(note.split())[:220] if isinstance(note, str) else ""
                 if kind == "blocked":
                     reason = f" Obstacle reported: {note}" if note else ""
+                    if not deep:
+                        failures = FAST_RECOVERY_LIMIT - 1
                     raise InvalidAction("The quiz is still open. Inspect the visible controls and try a different method." + reason)
                 if kind == "done":
                     evidence = action.get("evidence")
@@ -350,7 +366,7 @@ class Session:
                     if revision != self.revision:
                         continue
                     if delayed and ((await self.active_page(context))[0] != page or await observation.changed()):
-                        raise InvalidAction("The question changed before validation. Reading it again.")
+                        raise PageChanged("The question changed before validation. Reading it again.")
                     if kind in {"point", "drag"}:
                         current_image = await page.screenshot()
                         if not current_image or picture_changed(image, current_image):
@@ -361,7 +377,8 @@ class Session:
                     if fingerprint in failed_gestures or Counter(repeat)[fingerprint] >= 2:
                         raise InvalidAction("This action already produced no progress on this screen. Choose a different action.")
                     repeat.append(fingerprint)
-                    self.event("phase", {"drag": "Dragging", "pair": "Matching the choices"}.get(kind, "Applying the action"))
+                    self.event("phase", {"drag": "Dragging", "pair": "Matching the choices",
+                                        "match": "Matching the choices"}.get(kind, "Applying the action"))
                     await observation.act(action, lambda: revision == self.revision)
                 if revision != self.revision:
                     continue
@@ -373,9 +390,15 @@ class Session:
                         continue
                     result["observedResult"] = "The page changed after the drop. Check the placement and site feedback."
                     self.event("log", "Drag and drop · visible change verified.")
-                elif kind == "pair":
-                    result["observedResult"] = "The page changed after selecting the category and its possibility."
+                elif kind in {"match", "pair"}:
+                    result["observedResult"] = "The page changed after the matching selections."
                     self.event("log", "Pair selection · visible change verified.")
+                elif kind == "wait":
+                    if not await observation.changed():
+                        raise NoVisibleEffect("No visible progress. Choose a different action or scroll region.")
+                elif kind == "scroll" and "target" in action and "region" not in action:
+                    if not await observation.changed(effect=True) and not picture_changed(image, await page.screenshot()):
+                        raise NoVisibleEffect("This panel did not scroll. Choose another region or direction.")
                 elif kind == "click" and observation.matching_target(action):
                     await observation.tab.mouse("mouseMoved", 0, 0)
                     await observation.verify_effect(image, "The matching choice showed no visible response.")
@@ -389,6 +412,16 @@ class Session:
                 attempts.clear()
             except BrowserIntervention as exc:
                 intervention = str(exc)
+            except PageChanged as exc:
+                self.event("warning", str(exc))
+                failures = 0
+                attempts.clear()
+                retry_note = ""
+            except ModelError as exc:
+                if not deep:
+                    raise
+                self.event("warning", str(exc))
+                intervention = "The xhigh request failed. You can take over this page in the Chrome panel."
             except (InvalidAction, BrowserError) as exc:
                 if revision != self.revision:
                     continue
@@ -406,14 +439,17 @@ class Session:
                     attempted["result"] = retry_note
                     attempts.append(attempted)
                 self.event("warning", retry_note)
-                if failures >= RECOVERY_LIMIT:
-                    intervention = "Several approaches made no progress. You can take over this page in the Chrome panel."
+                if screen is None:
+                    read_failures += 1
+                if deep or read_failures >= 6:
+                    intervention = "The quiz needs help. You can take over this page in the Chrome panel."
             finally:
                 await observation.close()
             if intervention:
                 if revision == self.revision:
                     await self.login(context, intervention)
                     failures = 0
+                    read_failures = 0
                     retry_note = ""
                     repeat.clear()
                     attempts.clear()
@@ -443,14 +479,14 @@ class Session:
             return "Use pair or click/select the category, observe, then click the corresponding possibility. Drag had no effect."
         if drag_rejected:
             return "Drag had no effect here. Try a click on the visible control or inspect another part of the current question."
-        if failures >= 3:
+        if failures >= FAST_RECOVERY_LIMIT:
             return "Change strategy. Inspect the diagram or another part of the quiz panel, then try a different supported interaction."
         return "Re-read the latest screen and try an action that addresses the previous failure."
 
     @staticmethod
     def action_fields(action):
-        return {key: action[key] for key in ("action", "target", "option", "direction", "x", "y",
-                                             "source", "destination") if key in action}
+        return {key: action[key] for key in ("action", "target", "option", "direction", "region", "x", "y",
+                                             "source", "destination", "pairs") if key in action}
 
     @classmethod
     def signature(cls, frames, action=None):
@@ -463,7 +499,7 @@ class Session:
             else:
                 states = [(item["label"], item.get("state"), item["visible"],
                            [opt["selected"] for opt in item.get("options", [])]) for item in zone["controls"]]
-                snapshot.append((zone["page"], zone["scroll"], text[:4500], states))
+                snapshot.append((zone["page"], zone["scroll"], zone.get("scrollRegions"), text[:4500], states))
         return json.dumps([snapshot, cls.action_fields(action) if action else None], ensure_ascii=False, sort_keys=True)
 
 

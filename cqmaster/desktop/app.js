@@ -85,7 +85,6 @@ function showSettings() {
     settingsDraft = true;
     $("api").value = settings.api || "";
     $("model").value = settings.model || "";
-    $("reasoning-effort").value = settings.reasoningEffort || "xhigh";
     $("parallel-requests").value = settings.parallelRequests || 1;
     $("api-key").value = "";
     hadKey = Boolean(settings.hasKey);
@@ -201,6 +200,29 @@ function renderLog(id, context, logs, empty, source) {
   if (nearEnd || switched) journal.scrollTop = journal.scrollHeight;
 }
 
+function renderTurns(mission, turns) {
+  const journal = $("ai-turns");
+  const key = JSON.stringify(turns);
+  const switched = journal.dataset.context !== mission.id;
+  if (!switched && journal.dataset.log === key) return;
+  const nearEnd = journal.scrollHeight - journal.scrollTop - journal.clientHeight < 30;
+  journal.dataset.context = mission.id;
+  journal.dataset.log = key;
+  const entries = turns.map((turn) => {
+    const entry = node("article", "", "ai-turn");
+    const mode = turn.effort === "xhigh" ? "xhigh" : "Fast";
+    entry.append(node("h3", `Step ${turn.step} · ${mode} · ${turn.status}`));
+    if (turn.reasoning) entry.append(node("h4", "Reasoning"), node("div", turn.reasoning, "turn-text"));
+    if (turn.answer || turn.response) {
+      entry.append(node("h4", "Response"), node("div", turn.answer || turn.response, "turn-text"));
+    }
+    if (turn.summary) entry.append(node("h4", "Explanation"), node("div", turn.summary, "turn-summary"));
+    return entry;
+  });
+  journal.replaceChildren(...(entries.length ? entries : [node("p", "AI responses will appear here when the session starts.")]));
+  if (switched || nearEnd) journal.scrollTop = journal.scrollHeight;
+}
+
 function elapsed(seconds) {
   const whole = Math.max(0, Math.floor(seconds));
   if (whole < 60) return `${whole}s`;
@@ -258,6 +280,7 @@ function renderChrome(mission, detail) {
   if (frame && selector.value !== frame.target) selector.value = frame.target;
   selector.disabled = !frame;
   for (const button of $("browser-toolbar").querySelectorAll("button")) button.disabled = !frame;
+  $("fill-credentials").hidden = !mission.hasCredentials;
 }
 
 function renderSession(mission, detail, ai) {
@@ -297,6 +320,7 @@ function renderSession(mission, detail, ai) {
   }
   renderChrome(mission, detail);
   text("preview-hint", activeStates.has(mission.state) ? "Waiting for the Chrome page…" : "Start or open Chrome.");
+  renderTurns(mission, detail.turns);
   renderLog("journal", mission.id, detail.logs, "Session events will appear here after you start.", (row) => row.area);
 }
 
@@ -342,9 +366,15 @@ function showMission(mission) {
     name: mission?.name || "", url: mission?.url || "", mode: mission?.mode || "goal",
     goal: mission?.goal || goals.goal || "", max_steps: mission?.max_steps || 150,
     extra_sites: mission?.extra_sites || "", answer_delay: mission?.answer_delay ?? 0,
+    login_origin: mission?.login_origin || "",
   })) missionForm.elements.namedItem(name).value = value;
   updateStepSetting(mission?.mode || "goal");
   $("advanced").open = false;
+  $("session-credentials").open = false;
+  $("clear-credentials").hidden = !mission?.hasCredentials;
+  text("credential-status", mission?.hasCredentials ?
+    "Credentials are saved on this PC. Enter both values to replace them or change the address." :
+    "Saved credentials can fill a sign-in form from the Chrome panel.");
   text("mission-heading", editing ? "Edit session" : "New session");
   text("mission-submit", editing ? "Save session" : "Create session");
   $("delete-mission").hidden = !editing;
@@ -608,7 +638,7 @@ function connect() {
   api = window.pywebview.api;
   async function poll() {
     await refresh();
-    setTimeout(poll, view === "sessions" && ["login", "paused"].includes(session()?.state) ? 250 : 700);
+    setTimeout(poll, view === "sessions" && activeStates.has(session()?.state) ? 250 : 700);
   }
   poll();
 }

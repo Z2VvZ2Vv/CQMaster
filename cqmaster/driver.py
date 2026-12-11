@@ -28,6 +28,10 @@ class NoVisibleEffect(InvalidAction):
     pass
 
 
+class PageChanged(InvalidAction):
+    pass
+
+
 SUBMIT_LABEL = re.compile(
     r"^(?:valider|soumettre|envoyer|confirmer|submit|confirm|check|vérifier|terminer|finish|send)"
     r"(?:\s|$|[.!?])", re.IGNORECASE,
@@ -43,14 +47,14 @@ def clean_text(text):
     return re.sub(r"\s+", " ", text).strip().casefold()
 
 
-def picture_changed(before, after):
+def picture_changed(before, after, *, minimum=150):
     if not before or not after:
         return False
     with Image.open(BytesIO(before)) as first, Image.open(BytesIO(after)) as second:
         size = (320, 200)
         change = ImageChops.difference(first.convert("RGB").resize(size), second.convert("RGB").resize(size))
         red, green, blue = change.split()
-        return sum(ImageChops.lighter(ImageChops.lighter(red, green), blue).histogram()[22:]) >= 150
+        return sum(ImageChops.lighter(ImageChops.lighter(red, green), blue).histogram()[22:]) >= minimum
 
 
 class Observation:
@@ -60,6 +64,7 @@ class Observation:
         self.frames = {}
         self.readings = {}
         self.targets = {}
+        self.regions = {}
         self.group = uuid4().hex
 
     def allowed_frames(self, frames):
@@ -93,6 +98,13 @@ class Observation:
                 controls.append({"id": number, **{key: value for key, value in control.items() if key != "href"}})
             areas.append({"page": readable_url(frame.url), "title": data["title"], "scroll": data["scroll"],
                           "text": data["text"], "controls": controls})
+            regions = []
+            for index, region in enumerate(data["scrollRegions"]):
+                number = len(self.regions) + 1
+                self.regions[number] = frame, root, index
+                regions.append({"id": number, **region})
+            if regions:
+                areas[-1]["scrollRegions"] = regions
             if data["matching"]:
                 areas[-1]["interaction"] = "category and possibility"
             if data["progress"]:
@@ -114,22 +126,29 @@ class Observation:
     @staticmethod
     def page_content(data):
         question = re.sub(r"\b\d{1,2}:\d{2}(?::\d{2})?\b", "<time>", clean_text(data["text"]))
-        return data["auth"], data["title"], question, data["scroll"], data["controls"]
+        controls = [control for control in data["controls"] if control.get("matchSide") or control.get("submit") or
+                    control["kind"] in {"radio", "checkbox", "option", "select", "combobox"}]
+        # Layout, scrolling, timer ticks and transient ARIA states in course navigation
+        # do not change the question read by the model.
+        return data["auth"], question, data["images"], sorted(
+            (control["label"], control["kind"], control.get("matchSide", ""),
+             tuple(option["label"] for option in control.get("options", []))) for control in controls)
 
-    async def changed(self):
+    async def changed(self, *, effect=False):
         current_frames = await self.tab.frames()
         if self.allowed_frames(current_frames) != list(self.readings):
             return True
         for frame, (world, _, data) in self.readings.items():
             current = await frame.evaluate(self.expression(frame, f"({SNAPSHOT})().data"), world)
-            if not current or self.page_content(data) != self.page_content(current):
+            if not current or (data != current if effect else self.page_content(data) != self.page_content(current)):
                 return True
         return False
 
-    async def verify_effect(self, before, message):
-        for delay in (0.25, 0.45, 0.65):
+    async def verify_effect(self, before, message, *, matching=False):
+        for delay in (0.10, 0.18, 0.32):
             await asyncio.sleep(delay)
-            if await self.changed() or picture_changed(before, await self.tab.screenshot()):
+            if (await self.changed(effect=not matching) or
+                    picture_changed(before, await self.tab.screenshot(), minimum=16 if matching else 150)):
                 return
         raise NoVisibleEffect(message)
 
@@ -138,7 +157,7 @@ class Observation:
         if any(type(number) is not int or number not in self.targets for number in (source, destination)):
             return None
         left, right = self.targets[source], self.targets[destination]
-        if left[0] != right[0] or not (left[-1]["visible"] and right[-1]["visible"]):
+        if left[0] != right[0]:
             return None
         sides = (left[-1].get("matchSide"), right[-1].get("matchSide"))
         if sides == ("category", "possibility"):
@@ -180,10 +199,18 @@ class Observation:
         elif kind == "drag":
             await self.drag(action.get("source"), action.get("destination"))
         elif kind == "pair":
-            await self.pair(action, can_continue)
+            await self.pairs([action], can_continue)
+        elif kind == "match":
+            await self.pairs(action.get("pairs"), can_continue, batch=True)
+        elif kind == "scroll" and "region" in action:
+            await self.scroll_region(action)
         elif kind == "scroll" and "target" not in action:
-            point = (VIEWPORT["width"] / 2, VIEWPORT["height"] / 2)
-            await self.scroll(*point, self.scroll_distance(action))
+            if self.regions:
+                number = max(self.regions, key=lambda identifier: self.region_score(identifier, action))
+                await self.scroll_region({**action, "region": number})
+            else:
+                point = (VIEWPORT["width"] / 2, VIEWPORT["height"] / 2)
+                await self.scroll(*point, self.scroll_distance(action))
         else:
             target = self.get_target(action.get("target"))
             if kind == "choose":
@@ -197,41 +224,113 @@ class Observation:
             await self.tab.click(*point)
             await self.verify_selection(target)
 
-    async def pair(self, action, can_continue):
-        source, destination = self.matching_ids(action) or (action.get("source"), action.get("destination"))
-        start, end = self.get_target(source), self.get_target(destination)
-        if (source == destination or start[0] != end[0] or
-                any(not target[-1]["visible"] or target[-1]["href"] or target[-1].get("submit")
-                    for target in (start, end))):
-            raise InvalidAction("Use two distinct visible choices in the same quiz area for a pair.")
-        if start[-1].get("matchSide") == "possibility" or end[-1].get("matchSide") == "category":
-            raise InvalidAction("Select a category first, then its possibility.")
+    @staticmethod
+    def choice_key(target):
+        frame, _, _, control = target
+        return frame, control["label"], control.get("matchSide")
+
+    @staticmethod
+    def matching_question(data):
+        return data["headings"], data["images"], sorted({
+            (control["label"], control["matchSide"]) for control in data["controls"] if control.get("matchSide")
+        })
+
+    async def pairs(self, actions, can_continue, *, batch=False):
+        if not isinstance(actions, list) or not 1 <= len(actions) <= 16:
+            raise InvalidAction("Provide between one and 16 distinct pairs.")
+        pairs = []
+        used = set()
+        for action in actions:
+            if not isinstance(action, dict):
+                raise InvalidAction("Provide a source and destination ID for each pair.")
+            identified = self.matching_ids(action)
+            if batch and not identified:
+                raise InvalidAction("Use only category and possibility IDs from the current question for a batch.")
+            source, destination = identified or (action.get("source"), action.get("destination"))
+            start, end = self.get_target(source), self.get_target(destination)
+            if (source == destination or start[0] != end[0] or {source, destination} & used or
+                    any(target[-1]["href"] or target[-1].get("submit") for target in (start, end))):
+                raise InvalidAction("Each pair must use distinct choices in the same quiz area.")
+            if start[-1].get("matchSide") == "possibility" or end[-1].get("matchSide") == "category":
+                raise InvalidAction("Select a category first, then its possibility.")
+            used.update((source, destination))
+            pairs.append((start, end))
         tab_ids = {tab.target for tab in await self.tab.chrome.tabs()}
-        await self.tab.click(*await self.control_point(start))
-        await self.tab.mouse("mouseMoved", 0, 0)
-        await asyncio.sleep(0.2)
-        if can_continue and not can_continue():
-            return
+        current = self
+        try:
+            for index, (start, end) in enumerate(pairs):
+                if index:
+                    current = await self.refresh_pair(start, tab_ids)
+                if not await current.click_choice(start, can_continue):
+                    return
+                if current is not self:
+                    await current.close()
+                current = await self.refresh_pair(end, tab_ids)
+                point = await current.choice_point(end)
+                image = await self.tab.screenshot()
+                if can_continue and not can_continue():
+                    return
+                await self.tab.click(*point)
+                await self.tab.mouse("mouseMoved", 0, 0)
+                await current.verify_effect(image, "The two clicks produced no visible pairing. Inspect the selected category and try another method.",
+                                            matching=True)
+                await current.close()
+                current = self
+        finally:
+            if current is not self:
+                await current.close()
+
+    async def refresh_pair(self, target, tab_ids):
         refreshed = Observation(self.tab, self.mission)
         try:
             await refreshed.read()
-            label, side = end[-1]["label"], end[-1].get("matchSide")
-            candidates = [target for target in refreshed.targets.values()
-                          if target[0] == end[0] and target[-1]["label"] == label
-                          and target[-1].get("matchSide") == side and target[-1]["visible"]
-                          and not target[-1]["href"] and not target[-1].get("submit")]
-            if len(candidates) != 1 or tab_ids != {tab.target for tab in await self.tab.chrome.tabs()}:
-                raise InvalidAction("The category was clicked. Re-read the current page before choosing its possibility.")
-            image = await self.tab.screenshot()
-            if not image or await refreshed.changed():
-                raise InvalidAction("The category was clicked. Inspect the new screen before choosing its possibility.")
-            if can_continue and not can_continue():
-                return
-            await self.tab.click(*await refreshed.control_point(candidates[0]))
-            await self.tab.mouse("mouseMoved", 0, 0)
-            await refreshed.verify_effect(image, "The two clicks produced no visible pairing. Inspect the selected category and try another method.")
-        finally:
+            frame = target[0]
+            if (frame not in refreshed.readings or
+                    self.matching_question(self.readings[frame][2]) !=
+                    self.matching_question(refreshed.readings[frame][2]) or
+                    tab_ids != {tab.target for tab in await self.tab.chrome.tabs()}):
+                raise PageChanged("The matching question changed. Reading the current question.")
+        except BaseException:
             await refreshed.close()
+            raise
+        return refreshed
+
+    async def choice_point(self, choice):
+        options = [target for target in self.targets.values() if
+                   self.choice_key(target) == self.choice_key(choice) and
+                   not target[-1]["href"] and not target[-1].get("submit")]
+        if len(options) != 1:
+            raise InvalidAction("The matching choice cannot be identified uniquely. Read the current question.")
+        return await self.control_point(options[0], scroll=True)
+
+    async def click_choice(self, choice, can_continue):
+        point = await self.choice_point(choice)
+        if can_continue and not can_continue():
+            return False
+        await self.tab.click(*point)
+        await self.tab.mouse("mouseMoved", 0, 0)
+        return True
+
+    def region_score(self, number, action):
+        frame, _, index = self.regions[number]
+        region = self.readings[frame][2]["scrollRegions"][index]
+        available = region["position"] if action.get("direction") == "up" else region["remaining"]
+        return available > 0, region["choices"], available
+
+    async def scroll_region(self, action):
+        number = action.get("region")
+        if type(number) is not int or number not in self.regions:
+            raise InvalidAction("Use a scroll region ID from the current observation.")
+        frame, root, index = self.regions[number]
+        previous = await frame.call(root, """function (index, distance) {
+            const el = this.scrollElements[index];
+            if (!el.isConnected) return false;
+            const before = el.scrollTop;
+            el.scrollBy({top: distance, behavior: 'instant'});
+            return el.scrollTop !== before;
+        }""", index, self.scroll_distance(action))
+        if not previous:
+            raise NoVisibleEffect("This panel did not scroll. Choose another region or direction.")
 
     def get_target(self, number):
         if type(number) is not int or number not in self.targets:
@@ -314,9 +413,10 @@ class Observation:
                 const [left, right] = [Math.max(0, box.left), Math.min(innerWidth, box.right)];
                 const [top, bottom] = [Math.max(0, box.top), Math.min(innerHeight, box.bottom)];
                 if (left >= right || top >= bottom) continue;
-                const [x, y] = [(left + right) / 2, (top + bottom) / 2];
-                const hit = document.elementFromPoint(x, y);
-                if (hit && el.contains(hit)) return [x, y];
+                for (const [px, py] of [[.5, .5], [.25, .5], [.75, .5], [.5, .25], [.5, .75]]) {
+                    const x = left + (right - left) * px, y = top + (bottom - top) * py;
+                    if (el.contains(document.elementFromPoint(x, y))) return [x, y];
+                }
             }
             return null;
         }""", index, scroll)

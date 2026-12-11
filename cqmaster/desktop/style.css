@@ -225,6 +225,14 @@ h1 { font-size: clamp(24px, 2.45vw, 34px); font-weight: 680; line-height: 1.15; 
 .notice { color: var(--danger); }
 .session-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(218px, 26%); gap: 15px; align-items: start; }
 .context-col { display: grid; gap: 15px; min-width: 0; }
+.session-feed { margin-top: 15px; }
+.advanced-logs > summary { cursor: pointer; font-weight: 650; padding: 14px 16px; }
+.ai-turn { border-bottom: 1px solid var(--line); padding: 10px 0; }
+.ai-turn:last-child { border-bottom: 0; }
+.ai-turn h3 { font-size: 13px; margin: 0 0 7px; }
+.ai-turn h4 { color: var(--muted); font-size: 11px; margin: 7px 0 3px; }
+.turn-text, .turn-summary { font-size: 12px; line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
+.turn-summary { color: var(--muted); margin-top: 6px; }
 .card { background: var(--card); border: 1px solid var(--line); border-radius: 13px; box-shadow: var(--shadow); min-width: 0; }
 .card-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 48px; padding: 10px 14px; border-bottom: 1px solid var(--line); }
 .card h2 { font-size: 14px; font-weight: 650; }
@@ -365,7 +373,6 @@ dialog::backdrop { background: #1b14285c; backdrop-filter: blur(2px); }
   .sidebar { padding-inline: 10px; }
   .session-grid { grid-template-columns: minmax(0, 1fr); }
   .activity-grid { grid-template-columns: minmax(0, 1fr); }
-  .context-col { grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr); }
   .page-head { align-items: flex-start; flex-direction: column; gap: 11px; }
   .content { padding-top: 19px; }
 }
