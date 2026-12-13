@@ -251,6 +251,8 @@ class Session:
             await observation.close()
 
     async def run(self, settings, manual):
+        if self.mission.reasoning:
+            settings = replace(settings, reasoning=self.mission.reasoning)
         final_state = "idle"
         context = visual = None
         self.event("state", "opening")

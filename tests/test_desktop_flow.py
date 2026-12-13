@@ -606,6 +606,36 @@ class SessionSettings(unittest.TestCase):
             config.save_config(config.Settings(reasoning="xhigh"), [])
             self.assertEqual(config.load_config()[0].reasoning, "xhigh")
 
+    def test_session_reasoning_can_override_and_restore_global_default(self):
+        with TemporaryDirectory() as folder, patch.object(config, "DATA_DIR", Path(folder)):
+            path = Path(folder) / "config.json"
+            path.write_text(json.dumps({
+                "settings": {"reasoning": "low"},
+                "missions": [{"name": "Voltaire", "url": "https://example.com"}],
+            }), encoding="utf-8")
+            desktop = Desktop()
+            try:
+                public = desktop.state(None, -1)["sessions"][0]
+                self.assertEqual(public["reasoning"], "")
+                data = {"id": public["id"], "name": public["name"], "url": public["url"],
+                        "mode": public["mode"], "goal": public["goal"], "extra_sites": ""}
+                desktop._event(public["id"], "state", "stopped")
+                self.assertIn("error", desktop.save_mission({**data, "reasoning": "invalid"}))
+                self.assertEqual(desktop.save_mission({**data, "reasoning": "xhigh"}), {"id": public["id"]})
+                settings, missions = config.load_config()
+                self.assertEqual(settings.reasoning, "low")
+                self.assertEqual(missions[0].reasoning, "xhigh")
+                public = desktop.state(public["id"], -1)["sessions"][0]
+                self.assertEqual((public["reasoning"], public["state"]), ("xhigh", "stopped"))
+                self.assertEqual(desktop.save_mission(data), {"id": public["id"]})
+                self.assertEqual(config.load_config()[1][0].reasoning, "xhigh")
+                self.assertEqual(desktop.save_mission({**data, "reasoning": ""}), {"id": public["id"]})
+                self.assertEqual(config.load_config()[1][0].reasoning, "")
+            finally:
+                desktop._close()
+                desktop._runtime.thread.join(3)
+                desktop._runtime.loop.close()
+
     def test_netacad_default_and_updating_an_existing_sign_in_address(self):
         course = "https://www.netacad.com/courses/quiz"
         self.assertEqual(default_sign_in(course), "https://auth.netacad.com")
@@ -869,6 +899,28 @@ class DesktopFlow(unittest.IsolatedAsyncioTestCase):
         finally:
             await context.close()
 
+    async def test_session_reasoning_form(self):
+        job = config.Mission("Voltaire", self.address + "/index.html")
+        context = await Session(job, lambda *_: None).open_browser()
+        try:
+            tab = await context.initial_tab()
+            await tab.goto(job.url)
+            reply = await tab.command("Runtime.evaluate", {
+                "expression": """(async () => {
+                    if (document.readyState !== 'complete') await new Promise(resolve => addEventListener('load', resolve));
+                    showMission({name: 'Voltaire', reasoning: 'xhigh'});
+                    const saved = new FormData(missionForm).get('reasoning');
+                    dialog.close();
+                    showMission(null);
+                    return [saved, new FormData(missionForm).get('reasoning')];
+                })()""",
+                "returnByValue": True, "awaitPromise": True,
+            })
+            self.assertNotIn("exceptionDetails", reply)
+            self.assertEqual(reply["result"]["value"], ["xhigh", ""])
+        finally:
+            await context.close()
+
     async def test_timed_wait_and_lesson_recall(self):
         self.server.lesson_requests = []
         job = config.Mission("Cours", self.address + "/course-notes")
@@ -957,16 +1009,18 @@ class DesktopFlow(unittest.IsolatedAsyncioTestCase):
         self.assertIn("feedback", requests[3][0]["answerReview"])
 
     async def test_manual_reasoning_levels_apply_to_every_request(self):
-        for effort in ("low", "xhigh"):
+        for default, override, effort in (("low", "", "low"), ("low", "xhigh", "xhigh")):
             self.server.reasoning_requests.clear()
-            mission = config.Mission("Reasoning", self.address + "/raisonnement", mode="auto", max_steps=9)
-            settings = config.Settings(api=self.address, model="qwen-test", reasoning=effort)
+            mission = config.Mission("Reasoning", self.address + "/raisonnement", mode="auto", max_steps=9,
+                                     reasoning=override)
+            settings = config.Settings(api=self.address, model="qwen-test", reasoning=default)
             states = []
             session = Session(mission, lambda _, kind, value: states.append(value) if kind == "state" else None)
             await asyncio.wait_for(session.run(settings, False), 45)
             self.assertEqual(states[-1], "done")
             self.assertGreater(len(self.server.reasoning_requests), 1)
             self.assertEqual({opts["reasoning_effort"] for _, opts in self.server.reasoning_requests}, {effort})
+            self.assertEqual(settings.reasoning, default)
 
     async def test_deep_review_can_correct_a_selected_answer_before_submission(self):
         events = []

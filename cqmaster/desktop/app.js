@@ -632,7 +632,7 @@ function showMission(mission) {
     name: mission?.name || "", url: mission?.url || "", mode: mission?.mode || "goal",
     goal: mission?.goal || goals.goal || "", max_steps: mission?.max_steps || 150,
     extra_sites: mission?.extra_sites || "", answer_delay: mission?.answer_delay ?? 0,
-    login_origin: mission?.login_origin || "",
+    login_origin: mission?.login_origin || "", reasoning: mission?.reasoning || "",
   })) missionForm.elements.namedItem(name).value = value;
   updateStepSetting(mission?.mode || "goal");
   $("advanced").open = false;

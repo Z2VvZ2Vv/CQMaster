@@ -10,6 +10,7 @@ DEFAULT_API = "http://pop-os-comfyui.tail917fd3.ts.net:8080"
 DEFAULT_MODEL = "/etc/ajean/models/Swift-1.5-Qwen3.8-27B-Q8_0.gguf"
 MAX_ANSWER_DELAY = 300
 REASONING_MODES = ("auto", "low", "xhigh")
+SESSION_REASONING_MODES = ("", *REASONING_MODES)
 GOALS = {"goal": "Complete every module in the open course.",
          "auto": "Finish the open quiz and verify its result."}
 LEGACY_GOALS = {
@@ -73,6 +74,7 @@ class Mission:
     answer_delay: int = 0
     login_origin: str = ""
     login_secret: str = field(default="", repr=False)
+    reasoning: str = ""
 
     @property
     def scope(self):
@@ -95,6 +97,8 @@ def load_config():
         missions = [Mission(**entry) for entry in data.get("missions", [])]
         for mission in missions:
             mission.goal = LEGACY_GOALS.get(mission.goal, mission.goal)
+            if mission.reasoning not in SESSION_REASONING_MODES:
+                mission.reasoning = ""
             if type(mission.answer_delay) is not int or not 0 <= mission.answer_delay <= MAX_ANSWER_DELAY:
                 mission.answer_delay = 0
         if any(len(entry.id) != 32 or any(char not in "0123456789abcdef" for char in entry.id)

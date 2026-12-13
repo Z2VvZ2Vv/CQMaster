@@ -20,7 +20,10 @@ from urllib.parse import urlsplit
 import webview
 from pywintypes import error as WindowsError
 
-from .config import DATA_DIR, GOALS, MAX_ANSWER_DELAY, REASONING_MODES, Mission, Settings, load_config, origin, save_config, web_url
+from .config import (
+    DATA_DIR, GOALS, MAX_ANSWER_DELAY, REASONING_MODES, SESSION_REASONING_MODES,
+    Mission, Settings, load_config, origin, save_config, web_url,
+)
 from .login import default_sign_in, protect
 from .memory import CourseNotes
 from .model import ModelError
@@ -28,7 +31,7 @@ from .runtime import Runtime
 
 
 BUSY = {"opening", "login", "running", "paused", "stopping"}
-VERSION = "2.1.1"
+VERSION = "2.1.2"
 ASSETS = Path(__file__).with_name("desktop")
 ACTIVITY = logging.getLogger("cqmaster.activity")
 ACTIVITY.setLevel(logging.INFO)
@@ -216,8 +219,11 @@ class Desktop:
                 goal = data["goal"].strip() or GOALS[mode]
                 if len(goal) > 2500:
                     raise ValueError("The goal must contain at most 2,500 characters.")
+                reasoning = data.get("reasoning", current.reasoning if current else "")
+                if reasoning not in SESSION_REASONING_MODES:
+                    raise ValueError("Choose Use global setting, Auto, Low, or High (xhigh) for this session.")
                 values = {"name": name, "url": address, "mode": mode, "goal": goal,
-                          "max_steps": limit, "extra_sites": sites, "answer_delay": delay}
+                          "max_steps": limit, "extra_sites": sites, "answer_delay": delay, "reasoning": reasoning}
                 username = data.get("login_username", "").strip()
                 password = data.get("login_password", "")
                 saved_address = current.login_origin if current else ""
@@ -246,7 +252,7 @@ class Desktop:
             result = self._save(self._settings, missions)
             if result:
                 return result
-            if current and mission != current:
+            if current and replace(mission, reasoning=current.reasoning) != current:
                 self._images.pop(mission.id, None)
                 self._lessons.pop(mission.id, None)
                 self._steps.pop(mission.id, None)

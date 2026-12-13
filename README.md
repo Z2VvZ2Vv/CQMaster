@@ -22,7 +22,7 @@ With automatic reasoning, CQMaster uses fast navigation and light reasoning for 
 
 ## Workspace
 
-The title bar identifies v2.1.1 and the first eight characters of the executable fingerprint. **All sessions** opens at startup. Visible tiles show live snapshots of active Chrome sessions, including manual control and sign-in screens. The overview stops requesting frames for hidden tiles. Closed browsers show a placeholder. Search by name or site, filter by status and select a tile to open it. Viewing another session leaves running sessions active. Progress and step counters reflect the current app run.
+The title bar identifies the version and the first eight characters of the executable fingerprint. **All sessions** opens at startup. Visible tiles show live snapshots of active Chrome sessions, including manual control and sign-in screens. The overview stops requesting frames for hidden tiles. Closed browsers show a placeholder. Search by name or site, filter by status and select a tile to open it. Viewing another session leaves running sessions active. Progress and step counters reflect the current app run.
 
 The zoom selector adjusts the interface independently of the course page. **Auto** uses 67% at Windows scaling of 300%. The sidebar button makes room for Chrome. During manual control, use the arrows and tab selector in the browser toolbar. **Shift+Esc** moves keyboard focus to the tab selector.
 
@@ -56,7 +56,7 @@ The **Assistant** panel shows the current step and last proposal. Expand **Reaso
 
 CQMaster sends one AI request at a time by default. Change **Simultaneous AI requests** in **Settings** if your server handles more concurrent work. Chrome sessions can run in parallel while they share those request slots.
 
-In **Settings → Reasoning**, choose **Auto** for adaptive reasoning or apply **Low** or **High (xhigh)** to every AI request in a new session.
+Set the default in **Settings → Default reasoning**. In **New session** or **Edit session**, use **Reasoning for this session** to inherit that default or select **Auto**, **Low**, or **High (xhigh)**. The selected mode takes effect when the session starts.
 
 Configuration, browser profiles, question history and the rotating `CQMaster.log` file are stored in `%LOCALAPPDATA%\CQMaster`. Screenshots and raw AI conversations are kept in memory. Server and model settings apply to new sessions, and changes to the queue limit apply to the current queue.
 
