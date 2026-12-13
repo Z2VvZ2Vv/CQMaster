@@ -12,21 +12,27 @@
 </head>
 <body>
   <div class="shell">
-    <aside class="sidebar" aria-label="Main navigation">
+    <aside class="sidebar" id="sidebar" aria-label="Main navigation">
       <button class="brand plain" id="home" type="button" aria-label="CQMaster home">
         <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span>
         <strong>CQMaster</strong>
       </button>
-      <button class="button button-new" type="button" data-do="new">
+      <button class="button button-new" type="button" data-do="new" title="New session">
         <span class="glyph" aria-hidden="true">&#xE710;</span>New session
+      </button>
+      <button class="nav-button" id="overview-nav" type="button" data-do="overview">
+        <svg width="17" height="17" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+          <rect x="2" y="2" width="6" height="6" rx="1.5"/><rect x="12" y="2" width="6" height="6" rx="1.5"/>
+          <rect x="2" y="12" width="6" height="6" rx="1.5"/><rect x="12" y="12" width="6" height="6" rx="1.5"/>
+        </svg>All sessions
       </button>
       <div class="sidebar-heading"><h2>Sessions</h2><span id="session-count"></span></div>
       <nav class="sessions" id="sessions" aria-label="Sessions"></nav>
       <div class="sidebar-foot">
-        <button class="nav-button" id="ai-nav" type="button" data-do="activity">
+        <button class="nav-button" id="ai-nav" type="button" data-do="activity" title="AI activity">
           <span class="glyph" aria-hidden="true">&#xE9D9;</span>AI activity
         </button>
-        <button class="nav-button" id="settings-nav" type="button" data-do="settings">
+        <button class="nav-button" id="settings-nav" type="button" data-do="settings" title="Settings">
           <span class="glyph" aria-hidden="true">&#xE713;</span>Settings
         </button>
         <div class="model-strip">
@@ -38,8 +44,23 @@
 
     <div class="workspace">
       <header class="commandbar">
-        <div class="breadcrumbs"><span>Workspace</span><span class="glyph" aria-hidden="true">&#xE76C;</span><strong id="breadcrumb">Sessions</strong></div>
+        <div class="breadcrumbs">
+          <button type="button" class="plain" id="toggle-sidebar" title="Toggle sidebar" aria-label="Toggle sidebar" aria-controls="sidebar" aria-expanded="true">
+            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="4"/><path d="M9 4v16"/></svg>
+          </button>
+          <button type="button" class="plain" id="breadcrumb" data-do="overview" title="All sessions">All sessions</button>
+        </div>
         <div class="command-status">
+          <span id="build" class="build"></span>
+          <select id="display-scale" aria-label="Interface zoom" title="Interface zoom">
+            <option value="auto">Auto</option>
+            <option value="0.6">60%</option>
+            <option value="0.7">70%</option>
+            <option value="0.8">80%</option>
+            <option value="0.9">90%</option>
+            <option value="1">100%</option>
+            <option value="1.1">110%</option>
+          </select>
           <span class="activity-count" id="activity-count" hidden></span>
           <button class="queue-shortcut" id="queue-shortcut" type="button" data-do="activity" hidden>
             <span class="glyph" aria-hidden="true">&#xE9D9;</span><span id="queue-shortcut-text"></span>
@@ -49,7 +70,29 @@
 
       <main class="content" id="workspace">
         <div class="notice" role="status" id="notice" hidden></div>
-        <section class="empty" id="empty-view">
+        <section class="overview" id="overview-view" aria-labelledby="overview-title" hidden>
+          <header class="page-head">
+            <div class="page-title"><h1 id="overview-title">All sessions</h1><p id="overview-count"></p></div>
+            <button type="button" class="button primary" data-do="new"><span class="glyph" aria-hidden="true">&#xE710;</span>New session</button>
+          </header>
+          <div class="session-filters">
+            <label class="session-search"><span class="glyph" aria-hidden="true">&#xE721;</span>
+              <input id="session-search" type="search" placeholder="Search sessions or sites" aria-label="Search sessions or sites">
+            </label>
+            <select id="state-filter" aria-label="Filter by status">
+              <option value="all">All statuses</option>
+              <option value="running">Running</option>
+              <option value="attention">Needs attention</option>
+              <option value="paused">Manual control</option>
+              <option value="idle">Ready</option>
+              <option value="stopped">Stopped</option>
+              <option value="done">Completed</option>
+            </select>
+          </div>
+          <div id="session-list"></div>
+          <p id="no-results" role="status" hidden>No matching sessions. <button class="plain" type="button" id="reset-search">Clear filters</button></p>
+        </section>
+        <section class="empty" id="empty-view" hidden>
           <div class="empty-art" aria-hidden="true">
             <div class="empty-mock">
               <span class="mock-head"><i></i><i></i><i></i></span>
@@ -57,8 +100,8 @@
             </div>
             <span class="empty-spark glyph">&#xE73E;</span>
           </div>
-          <h1>Set up your first quiz</h1>
-          <p>Choose a site and a goal. Follow the quiz while the model works.</p>
+          <h1>What are you learning today?</h1>
+          <p>Open a course, set a goal and follow along in Chrome.</p>
           <button class="button primary" type="button" data-do="new"><span class="glyph" aria-hidden="true">&#xE710;</span>New session</button>
         </section>
 
@@ -76,7 +119,7 @@
           </div>
           <div class="session-grid">
             <section class="card browser-card" aria-labelledby="preview-title">
-              <header class="card-head">
+              <header class="card-head" id="chrome-header">
                 <h2 id="preview-title"><span class="glyph" aria-hidden="true">&#xE774;</span><span id="browser-name">Browser</span></h2>
                 <button class="icon-button" id="expand-chrome" type="button" aria-label="Expand browser panel" aria-pressed="false" title="Expand browser panel"><span class="glyph" aria-hidden="true">&#xE740;</span></button>
               </header>
@@ -85,7 +128,10 @@
                 <button class="icon-button" type="button" data-browser="forward" aria-label="Forward" title="Forward"><span class="glyph" aria-hidden="true">&#xE72A;</span></button>
                 <button class="icon-button" type="button" data-browser="reload" aria-label="Reload page" title="Reload page"><span class="glyph" aria-hidden="true">&#xE72C;</span></button>
                 <button class="icon-button" type="button" data-browser="home" aria-label="Open quiz address" title="Open quiz address"><span class="glyph" aria-hidden="true">&#xE80F;</span></button>
-                <select id="chrome-tab" aria-label="Browser tab"></select>
+                <div class="tab-field">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></svg>
+                  <select id="chrome-tab" aria-label="Browser tab"></select>
+                </div>
                 <button class="button secondary" id="fill-credentials" type="button" data-browser="credentials" hidden>Fill saved sign-in</button>
               </div>
               <div class="viewport" id="chrome-surface" tabindex="-1" aria-label="Interactive browser page" aria-describedby="browser-keys">
@@ -99,18 +145,33 @@
                   <p id="preview-hint">Start the session to see the browser here.</p>
                 </div>
               </div>
-              <p class="browser-keys" id="browser-keys" hidden>Click the page to type. Shift+Esc returns focus to CQMaster.</p>
+              <p class="browser-keys" id="browser-keys" hidden>Click the page to type <span>·</span> <kbd>Shift</kbd> + <kbd>Esc</kbd> returns to the toolbar</p>
               <p class="form-status error browser-input-status" id="browser-input-status" role="status" hidden></p>
               <footer class="browser-foot"><span class="status" id="preview-status"><i></i><span></span></span><span id="preview-step" hidden></span></footer>
             </section>
             <div class="context-col">
+              <section class="card assistant-card" aria-labelledby="ai-live-title">
+                <header class="card-head">
+                  <h2 id="ai-live-title"><span class="ai-indicator" id="ai-indicator" aria-hidden="true"></span>Assistant</h2>
+                  <span class="read-only" id="ai-step"></span>
+                </header>
+                <div class="assistant-body">
+                  <strong id="ai-phase"></strong>
+                  <p id="ai-note"></p>
+                </div>
+                <details id="reasoning-panel">
+                  <summary>Reasoning &amp; responses</summary>
+                  <div class="journal ai-turns" id="ai-turns" tabindex="0" aria-labelledby="ai-live-title"></div>
+                </details>
+              </section>
               <section class="card goal-card" aria-labelledby="goal-title">
                 <header class="card-head"><h2 id="goal-title"><span class="glyph" aria-hidden="true">&#xE81E;</span>Goal</h2></header>
                 <div class="goal-body">
-                  <p id="session-goal"></p>
+                  <details class="instructions"><summary>Instructions</summary><p id="session-goal"></p></details>
                   <div class="progress-data"><span id="step-label">Steps</span><strong id="step-count">—</strong></div>
                   <progress id="steps" max="150" value="0" aria-label="Steps used"></progress>
                   <p id="progress-basis" class="progress-basis" hidden></p>
+                  <button type="button" class="plain" id="open-notes">Lesson notes</button>
                 </div>
               </section>
               <details class="card advanced-logs">
@@ -120,10 +181,6 @@
               </details>
             </div>
           </div>
-          <section class="card session-feed" aria-labelledby="ai-live-title">
-            <header class="card-head"><h2 id="ai-live-title">Live AI responses</h2></header>
-            <div class="journal ai-turns" id="ai-turns" tabindex="0" aria-labelledby="ai-live-title"></div>
-          </section>
         </section>
 
         <section class="activity-view" id="activity-view" hidden>
@@ -226,6 +283,12 @@
     </form>
   </dialog>
 
+  <dialog id="notes-dialog" aria-labelledby="notes-heading">
+    <header class="dialog-head"><h2 id="notes-heading">Lesson notes</h2>
+      <form method="dialog"><button class="button secondary">Close</button></form>
+    </header>
+    <div class="dialog-fields" id="notes-list"></div>
+  </dialog>
   <dialog id="delete-dialog" aria-labelledby="delete-heading" aria-describedby="delete-message">
     <header class="dialog-head"><h2 id="delete-heading">Delete session?</h2></header>
     <div class="dialog-fields">

@@ -147,6 +147,8 @@ class Observation:
                           "text": data["text"], "controls": controls})
             if data.get("activeQuestion"):
                 areas[-1]["activeQuestion"] = data["activeQuestion"]
+            if data.get("videos"):
+                areas[-1]["videos"] = data["videos"]
             regions = []
             for index, region in enumerate(data["scrollRegions"]):
                 number = len(self.regions) + 1

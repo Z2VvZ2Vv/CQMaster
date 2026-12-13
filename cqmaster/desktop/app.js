@@ -12,7 +12,7 @@ const deleteDialog = $("delete-dialog");
 const missionForm = $("mission-form");
 const settingsForm = $("settings-form");
 const surface = $("chrome-surface");
-let view = "sessions";
+let view = "overview";
 let browserName = "Browser";
 let selected = null;
 let editing = null;
@@ -30,6 +30,55 @@ let browser = null;
 let browserQueue = Promise.resolve();
 let pointer = null;
 let wheel = null;
+let sidebarPreference = null;
+
+function updateSidebar() {
+  const manual = view === "sessions" && ["login", "paused"].includes(session()?.state);
+  const collapsed = sidebarPreference ?? (manual || document.body.classList.contains("compact"));
+  document.body.classList.toggle("collapsed", collapsed);
+  $("toggle-sidebar").setAttribute("aria-expanded", String(!collapsed));
+}
+$("toggle-sidebar").addEventListener("click", () => {
+  sidebarPreference = !document.body.classList.contains("collapsed");
+  updateSidebar();
+});
+
+function resizeWorkspace() {
+  const choice = $("display-scale").value;
+  const automatic = Math.max(.6, Math.min(1, 2 / window.devicePixelRatio));
+  const zoom = choice === "auto" ? automatic : Number(choice);
+  document.body.style.zoom = zoom;
+  document.documentElement.style.setProperty("--workspace-height", (innerHeight / zoom) + "px");
+  document.body.classList.toggle("compact", innerWidth / zoom < 1030);
+  document.body.classList.toggle("narrow", innerWidth / zoom < 800);
+  updateSidebar();
+  $("display-scale").options[0].textContent = "Auto · " + Math.round(100 * automatic) + "%";
+}
+$("display-scale").addEventListener("change", resizeWorkspace);
+window.addEventListener("resize", resizeWorkspace);
+resizeWorkspace();
+
+$("reasoning-panel").addEventListener("toggle", () => refresh());
+$("open-notes").addEventListener("click", async () => {
+  const id = selected;
+  const list = $("notes-list");
+  list.replaceChildren(node("p", "Loading…"));
+  $("notes-dialog").showModal();
+  try {
+    const notes = await api.lesson_notes(id);
+    if (id !== selected) return;
+    list.replaceChildren(node("p", notes.length
+      ? "Excerpts saved on this PC, newest first. Up to three relevant excerpts are sent with each quiz question."
+      : "In Goal mode, visible lesson excerpts will appear here as you read."));
+    for (const note of notes.reverse()) {
+      const article = node("article");
+      article.append(node("strong", note.section || "Lesson"), node("p", note.passage));
+      list.append(article);
+    }
+  } catch {
+    list.replaceChildren(node("p", "Could not read the lesson notes."));
+  }
+});
 
 function node(tag, text, className) {
   const element = document.createElement(tag);
@@ -144,16 +193,126 @@ function session() {
 }
 
 function select(id) {
-  if (selected !== id) clearPreview();
+  if (selected !== id) {
+    clearPreview();
+    $("reasoning-panel").open = false;
+    document.querySelector(".instructions").open = false;
+  }
   selected = id;
+  if (document.body.classList.contains("narrow")) sidebarPreference = null;
+  $("workspace").scrollTop = 0;
   showSessions();
 }
 
 function showSessions() {
-  view = "sessions";
+  view = selected ? "sessions" : "overview";
   status("notice", "");
   refresh();
 }
+
+function showOverview() {
+  select(null);
+}
+
+let overviewKey;
+function renderOverview() {
+  const search = $("session-search").value.trim().toLocaleLowerCase();
+  const filter = $("state-filter").value;
+  const rows = sessions.filter(mission => {
+    if (!(mission.name + " " + mission.host).toLocaleLowerCase().includes(search)) return false;
+    if (filter === "attention") return ["login", "blocked"].includes(mission.state);
+    if (filter === "running") return ["running", "opening", "stopping"].includes(mission.state);
+    return filter === "all" || filter === mission.state;
+  });
+  const key = JSON.stringify([sessions.length, rows]);
+  if (overviewKey === key) return;
+  overviewKey = key;
+  const total = sessions.length;
+  text("overview-count", rows.length === total ? total + (total === 1 ? " session" : " sessions")
+    : rows.length + " of " + total + " sessions");
+  $("no-results").hidden = !!rows.length;
+  const list = $("session-list");
+  const existing = new Map(Array.from(list.children, row => [row.dataset.session, row]));
+  const focused = list.contains(document.activeElement) && document.activeElement.dataset.session;
+  list.replaceChildren(...rows.map(mission => {
+    const row = existing.get(mission.id) || node("button", "", "overview-row");
+    row.type = "button";
+    row.dataset.session = mission.id;
+    const active = ["running", "login", "paused"].includes(mission.state);
+    let screen = row.querySelector(".live-screen");
+    if (!screen || row.dataset.state !== mission.state) {
+      screen = node("span", "", "live-screen");
+      const empty = node("span", "", "tile-placeholder");
+      empty.append(icon("E774"), node("span", active || mission.state === "opening" ?
+        "Connecting to Chrome…" : "Browser closed"));
+      screen.append(empty);
+      if (active) {
+        const img = node("img");
+        img.alt = "Live view of " + mission.name;
+        img.draggable = false;
+        img.hidden = true;
+        img.addEventListener("load", () => { img.hidden = false; empty.hidden = true; });
+        screen.append(img);
+      }
+    }
+    row.dataset.state = mission.state;
+    const name = node("span", "", "row-name");
+    name.append(node("strong", mission.name), node("small", mission.host + " · " +
+      (mission.mode === "goal" ? "Goal" : "Auto")));
+    const metric = node("span", "", "row-progress");
+    if (mission.mode === "goal" && mission.progressPercent != null) {
+      const progress = node("progress");
+      progress.value = mission.progressPercent;
+      progress.max = 100;
+      metric.append(progress, node("span", mission.progressPercent + "%"));
+    } else if (mission.currentStep) {
+      metric.textContent = "Step " + mission.currentStep;
+    }
+    const badge = node("span", mission.retry || states[mission.state], "status status-" +
+      (mission.retry ? "paused" : mission.state));
+    badge.prepend(node("i"));
+    const header = node("span", "", "tile-heading");
+    header.append(name, badge);
+    const footer = node("span", "", "tile-footer");
+    footer.append(metric, node("span", "Open session"), icon("E76C"));
+    row.replaceChildren(header, screen, footer);
+    return row;
+  }));
+  if (focused) Array.from(list.children).find(row => row.dataset.session === focused)?.focus({preventScroll: true});
+}
+
+function visiblePreviews() {
+  if (view !== "overview" || document.hidden) return null;
+  const versions = {};
+  const panel = $("workspace").getBoundingClientRect();
+  for (const screen of $("session-list").querySelectorAll(".live-screen")) {
+    const img = screen.querySelector("img");
+    if (!img) continue;
+    const box = screen.getBoundingClientRect();
+    if (box.bottom > panel.top && box.top < panel.bottom)
+      versions[screen.parentElement.dataset.session] = Number(img.dataset.version || -1);
+  }
+  return versions;
+}
+
+function updatePreviews(previews) {
+  for (const row of $("session-list").children) {
+    const frame = previews?.[row.dataset.session];
+    const img = row.querySelector("img");
+    if (!frame || !img || Number(img.dataset.version) === frame.version) continue;
+    img.dataset.version = frame.version;
+    img.src = "data:image/jpeg;base64," + frame.jpeg;
+  }
+}
+
+$("session-search").addEventListener("input", renderOverview);
+$("state-filter").addEventListener("change", renderOverview);
+$("reset-search").addEventListener("click", () => {
+  $("session-search").value = "";
+  $("state-filter").value = "all";
+  renderOverview();
+  $("session-search").focus();
+});
 
 function showSettings() {
   view = "settings";
@@ -181,12 +340,19 @@ function showActivity() {
 }
 
 function renderViews(mission) {
+  updateSidebar();
+  if (view !== "overview" && overviewKey !== undefined) {
+    $("session-list").replaceChildren();
+    overviewKey = undefined;
+  }
   $("settings-view").hidden = view !== "settings";
   $("activity-view").hidden = view !== "activity";
   $("session-view").hidden = view !== "sessions" || !mission;
-  $("empty-view").hidden = view !== "sessions" || !!mission;
-  text("breadcrumb", {settings: "Settings", activity: "AI activity"}[view] || mission?.name || "Sessions");
-  for (const [id, section] of [["settings-nav", "settings"], ["ai-nav", "activity"]]) {
+  $("overview-view").hidden = view !== "overview" || !sessions.length;
+  $("empty-view").hidden = view !== "overview" || !!sessions.length;
+  if (view === "overview") renderOverview();
+  text("breadcrumb", view === "sessions" ? "‹ All sessions" : "All sessions");
+  for (const [id, section] of [["settings-nav", "settings"], ["ai-nav", "activity"], ["overview-nav", "overview"]]) {
     if (view === section) $(id).setAttribute("aria-current", "page");
     else $(id).removeAttribute("aria-current");
   }
@@ -247,9 +413,9 @@ function renderActions(mission) {
     actions.push(actionButton("start", ["stopped", "blocked"].includes(state) ? "Resume" : "Start", "E768", "primary"));
   } else {
     if (state !== "stopping") actions.push(actionButton("stop", "Stop", "E71A"));
-    if (state === "login") actions.push(actionButton("lock", "Continue automation", "E768", "primary"));
+    if (state === "login") actions.push(actionButton("lock", "Continue", "E768", "primary"));
     if (state === "running") actions.push(actionButton("pause", `Control ${browserName}`, "E769", "primary"));
-    if (state === "paused") actions.push(actionButton("resume", "Resume automation", "E768", "primary"));
+    if (state === "paused") actions.push(actionButton("resume", "Resume AI", "E768", "primary"));
   }
   $("actions").replaceChildren(...actions);
 }
@@ -332,7 +498,17 @@ function renderActivity(ai) {
 
 function renderChrome(mission, detail) {
   const manual = ["login", "paused"].includes(mission.state);
-  $("login-info").hidden = !manual || !detail.intervention;
+  const section = $("session-view");
+  if (section.classList.contains("manual") !== manual) {
+    section.classList.toggle("manual", manual);
+    $("workspace").scrollTop = 0;
+    if (manual) {
+      $("browser-toolbar").append($("actions"));
+    } else {
+      section.querySelector(".page-head").append($("actions"));
+    }
+  }
+  $("login-info").hidden = mission.state !== "login" || !detail.intervention;
   text("intervention-message", detail.intervention || "");
   const frame = manual ? detail.browser : null;
   if (frame?.token !== browser?.token) {
@@ -356,7 +532,7 @@ function renderChrome(mission, detail) {
   }
   if (frame && selector.value !== frame.target) selector.value = frame.target;
   selector.disabled = !frame;
-  for (const button of $("browser-toolbar").querySelectorAll("button")) button.disabled = !frame;
+  for (const button of $("browser-toolbar").querySelectorAll("[data-browser]")) button.disabled = !frame;
   $("fill-credentials").hidden = !mission.hasCredentials;
 }
 
@@ -381,9 +557,9 @@ function renderSession(mission, detail, ai) {
   const badge = $("preview-status");
   badge.className = "status status-" + mission.state;
   const position = ai.waiting.findIndex((request) => request.owner === mission.id);
-  const processing = ai.active.some((request) => request.owner === mission.id);
+  const processing = ai.active.find((request) => request.owner === mission.id);
   const phase = detail.submitIn ? `Validating in ${detail.submitIn}s` : position !== -1 ? `Waiting for AI · #${position + 1}` :
-    processing ? "Waiting for AI response" : detail.phase;
+    processing ? `Waiting for AI · ${elapsed(ai.now - processing.startedAt)}` : detail.phase;
   badge.lastElementChild.textContent = mission.state === "running" && phase ? phase : states[mission.state];
   const activePhase = !goalMode && mission.state === "running" && Boolean(step);
   $("preview-step").hidden = !activePhase;
@@ -398,7 +574,18 @@ function renderSession(mission, detail, ai) {
   renderChrome(mission, detail);
   renderAiCursor(mission, detail);
   text("preview-hint", activeStates.has(mission.state) ? `Waiting for ${browserName}…` : `Start or open ${browserName}.`);
-  renderTurns(mission, detail.turns);
+  const running = mission.state === "running";
+  $("ai-indicator").classList.toggle("busy", running || mission.state === "opening");
+  text("ai-step", step ? "Step " + step : "");
+  const current = processing && position === -1
+    ? (detail.phase || "Analyzing") + " · " + elapsed(ai.now - processing.startedAt) : phase;
+  text("ai-phase", running && current ? current : states[mission.state]);
+  const note = detail.lastNote || "";
+  $("ai-note").hidden = !note;
+  text("ai-note", "Last proposal · " + note);
+  $("open-notes").hidden = !goalMode;
+  text("open-notes", "Lesson notes" + (detail.lessons == null ? "" : " · " + detail.lessons));
+  if ($("reasoning-panel").open) renderTurns(mission, detail.turns);
   renderLog("journal", mission.id, detail.logs, "Session events will appear here after you start.", (row) => row.area);
 }
 
@@ -407,21 +594,20 @@ async function refresh() {
   const request = ++requestId;
   const lookedUp = selected;
   try {
-    const data = await api.state(view === "sessions" ? lookedUp : null, imageId, view === "activity");
+    const data = await api.state(view === "sessions" ? lookedUp : null, imageId, view === "activity",
+      $("reasoning-panel").open, visiblePreviews());
     if (request !== requestId) return;
     sessions = data.sessions;
+    text("build", data.build);
     settings = data.settings;
     goals = data.goals;
     browserName = data.browserName || "Browser";
     text("browser-name", browserName);
-    if (!session() && sessions.length) {
-      selected = sessions[0].id;
-      clearPreview();
-      return refresh();
-    }
+    if (view === "sessions" && !session()) return showOverview();
     const mission = session();
     renderSidebar(data);
     renderViews(mission);
+    if (view === "overview") updatePreviews(data.previews);
     if (mission && view === "sessions" && lookedUp === selected) {
       imageId = data.detail.imageId;
       renderSession(mission, data.detail, data.ai);
@@ -480,6 +666,7 @@ document.addEventListener("click", (event) => {
   if (!candidate) return;
   if (candidate.dataset.session) select(candidate.dataset.session);
   switch (candidate.dataset.do) {
+    case "overview": showOverview(); break;
     case "settings": showSettings(); break;
     case "open-logs": window.pywebview.api.open_diagnostic_logs(); break;
     case "activity": showActivity(); break;
@@ -495,7 +682,7 @@ document.addEventListener("click", (event) => {
   }
 });
 
-$("home").addEventListener("click", showSessions);
+$("home").addEventListener("click", showOverview);
 $("expand-chrome").addEventListener("click", () => {
   const expanded = $("session-view").classList.toggle("browser-expanded");
   const label = expanded ? "Restore browser panel" : "Expand browser panel";
@@ -575,7 +762,7 @@ surface.addEventListener("keydown", (event) => {
   if (!browser || event.isComposing || ["Shift", "Control", "Alt", "Meta"].includes(event.key)) return;
   if (event.key === "Escape" && event.shiftKey) {
     event.preventDefault();
-    $("expand-chrome").focus();
+    $("chrome-tab").focus();
     return;
   }
   if (event.ctrlKey && event.key.toLowerCase() === "v") return;
@@ -617,12 +804,11 @@ $("delete-confirm").addEventListener("click", async () => {
       status("delete-status", result.error, "error");
       return;
     }
-    const index = sessions.findIndex((row) => row.id === id);
     sessions = sessions.filter((row) => row.id !== id);
     deleteDialog.close();
     dialog.close();
     editing = null;
-    select(sessions[Math.min(Math.max(0, index), sessions.length - 1)]?.id ?? null);
+    showOverview();
     if (result.warning) status("notice", result.warning);
   } catch {
     status("delete-status", "Could not delete the session.", "error");
@@ -719,7 +905,8 @@ function connect() {
   api = window.pywebview.api;
   async function poll() {
     await refresh();
-    setTimeout(poll, view === "sessions" && activeStates.has(session()?.state) ? 250 : 700);
+    const live = view === "overview" && !document.hidden && sessions.some(m => activeStates.has(m.state));
+    setTimeout(poll, live ? 300 : view === "sessions" && activeStates.has(session()?.state) ? 250 : 700);
   }
   poll();
 }

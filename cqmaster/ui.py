@@ -22,11 +22,13 @@ from pywintypes import error as WindowsError
 
 from .config import DATA_DIR, GOALS, MAX_ANSWER_DELAY, REASONING_MODES, Mission, Settings, load_config, origin, save_config, web_url
 from .login import default_sign_in, protect
+from .memory import CourseNotes
 from .model import ModelError
-from .runtime import Runtime, browser_name
+from .runtime import Runtime
 
 
 BUSY = {"opening", "login", "running", "paused", "stopping"}
+VERSION = "2.1.1"
 ASSETS = Path(__file__).with_name("desktop")
 ACTIVITY = logging.getLogger("cqmaster.activity")
 ACTIVITY.setLevel(logging.INFO)
@@ -56,9 +58,9 @@ def valid_browser_input(action):
 
 
 class Desktop:
-    def __init__(self):
+    def __init__(self, build="source"):
+        self._build = f"v{VERSION} · {build[:8]}"
         self._settings, self._missions = load_config()
-        self._browser_name = browser_name()
         self._lock = RLock()
         self._states = defaultdict(lambda: "idle")
         self._logs = defaultdict(lambda: deque(maxlen=150))
@@ -67,6 +69,7 @@ class Desktop:
         self._progress = {}
         self._images = {}
         self._phases = {}
+        self._lessons = {}
         self._browser = {}
         self._countdown = {}
         self._pointers = defaultdict(lambda: deque(maxlen=12))
@@ -74,6 +77,7 @@ class Desktop:
         self._intervention = {}
         self._ai_log = deque(maxlen=200)
         self._image_id = 0
+        self._watching = False
         self._runtime = Runtime(self._event, self._settings.parallel_requests)
 
     def _event(self, session, kind, value):
@@ -109,6 +113,8 @@ class Desktop:
                 self._progress[session] = value
             elif kind == "phase":
                 self._phases[session] = value
+            elif kind == "lessons":
+                self._lessons[session] = value
             elif kind == "countdown":
                 self._countdown[session] = value
             elif kind == "intervention":
@@ -119,20 +125,39 @@ class Desktop:
             elif kind in {"preview", "browser"}:
                 if kind == "browser":
                     value, self._browser[session] = value
+                if self._images.get(session, (0, None))[1] == value:
+                    return
                 self._image_id += 1
                 self._images[session] = (self._image_id, value)
 
-    def state(self, selected, image_id, activity=False):
+    def state(self, selected, image_id, activity=False, show_turns=False, visible=None):
+        versions = visible if isinstance(visible, dict) else {}
+        frames = {}
         with self._lock:
+            if versions or self._watching:
+                self._runtime.watch_previews(set(versions))
+                self._watching = bool(versions)
             sessions = []
             for mission in self._missions:
                 status = self._states[mission.id]
+                if mission.id in versions and status in {"running", "login", "paused"}:
+                    current, jpeg = self._images.get(mission.id, (0, None))
+                    if jpeg and versions[mission.id] != current:
+                        frames[mission.id] = (current, jpeg)
                 public = asdict(mission)
                 public.pop("login_secret")
+                phase = self._phases.get(mission.id, "")
                 sessions.append({**public, "state": status, "host": urlsplit(mission.url).netloc,
+                                 "retry": phase if status == "running" and phase.startswith("AI retry #") else "",
+                                 "progressPercent": (self._progress.get(mission.id) or {}).get("percent"),
+                                 "currentStep": (self._steps.get(mission.id) or (None,))[0],
                                  "hasCredentials": bool(mission.login_secret)})
             version, content = self._images.get(selected, (0, None))
-            detail = {"logs": list(self._logs.get(selected, ())), "turns": list(self._turns.get(selected, ())),
+            turns = self._turns.get(selected, ())
+            last_note = next((t["summary"] for t in reversed(turns)
+                              if t.get("summary") and t["status"] == "Complete"), "")
+            detail = {"logs": list(self._logs.get(selected, ())), "turns": list(turns) if show_turns else [],
+                      "lastNote": last_note[:200], "lessons": self._lessons.get(selected),
                       "step": self._steps.get(selected),
                       "progress": self._progress.get(selected), "phase": self._phases.get(selected),
                       "imageId": version, "browser": self._browser.get(selected),
@@ -145,8 +170,16 @@ class Desktop:
                 queue["logs"] = list(self._ai_log)
         if version != image_id or not content:
             detail["image"] = base64.b64encode(content).decode("ascii") if content else None
+        previews = {key: {"version": current, "jpeg": base64.b64encode(jpeg).decode("ascii")}
+                    for key, (current, jpeg) in frames.items()}
         return {"sessions": sessions, "detail": detail, "settings": values, "goals": GOALS, "ai": queue,
-                "browserName": self._browser_name}
+                "previews": previews,
+                "browserName": "Chrome", "build": self._build}
+
+    def lesson_notes(self, selected):
+        with self._lock:
+            mission = self._mission(selected)
+        return CourseNotes(mission).entries if mission else []
 
     def _mission(self, mission_id):
         return next((row for row in self._missions if row.id == mission_id), None)
@@ -215,6 +248,7 @@ class Desktop:
                 return result
             if current and mission != current:
                 self._images.pop(mission.id, None)
+                self._lessons.pop(mission.id, None)
                 self._steps.pop(mission.id, None)
                 if (mission.mode, mission.url, mission.goal) != (current.mode, current.url, current.goal):
                     self._progress.pop(mission.id, None)
@@ -240,7 +274,7 @@ class Desktop:
             result = self._save(self._settings, remaining)
             if result:
                 return result
-            for state in (self._states, self._logs, self._turns, self._steps, self._progress, self._images, self._phases,
+            for state in (self._states, self._logs, self._turns, self._steps, self._progress, self._images, self._phases, self._lessons,
                           self._browser, self._countdown, self._intervention, self._pointers):
                 state.pop(mission.id, None)
             self._ai_log = deque((row for row in self._ai_log if row["owner"] != mission.id),
@@ -364,10 +398,11 @@ def main():
         else:
             build = "source"
         ACTIVITY.info("CQMaster build=%s diagnostics=%s", build, path)
-        desktop = Desktop()
+        desktop = Desktop(build)
         webview.settings["OPEN_EXTERNAL_LINKS_IN_BROWSER"] = False
-        webview.create_window("CQMaster", str(ASSETS / "index.html"), js_api=desktop, width=1280, height=850,
-                              min_size=(785, 610), text_select=True, background_color="#f8f6fb")
+        webview.create_window(f"CQMaster {desktop._build}", str(ASSETS / "index.html"), js_api=desktop,
+                              width=1100, height=680, min_size=(480, 300), maximized=True,
+                              text_select=True, background_color="#f8f6fb")
         webview.start(gui="edgechromium", http_server=True, icon=str(ASSETS / "CQMaster.ico"))
     except Exception as exc:
         logging.exception("Could not start CQMaster")

@@ -327,6 +327,11 @@ class Tab:
             await self.command("Page.navigateToHistoryEntry", {"entryId": history["entries"][index]["id"]})
 
     async def screenshot(self):
+        # A debugging session can remain attached to an inactive tab. Wake its
+        # compositor before capturing, without navigating or replaying input.
+        if self.chrome.headless:
+            with suppress(BrowserError):
+                await self.command("Page.bringToFront", timeout=1)
         prefer_surface = self.target not in self.chrome.window_capture
         for from_surface in (prefer_surface, not prefer_surface):
             try:

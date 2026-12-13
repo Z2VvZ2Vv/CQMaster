@@ -6,7 +6,6 @@ from importlib.metadata import version
 import json
 import logging
 from math import ceil
-import os
 import re
 import threading
 from urllib.parse import urlsplit
@@ -14,11 +13,10 @@ from uuid import uuid4
 
 from . import config
 from .ai_queue import AIQueue
-from .chrome import BrowserError, BrowserSetupError, Chrome, DocumentChanged, VIEWPORT, chrome_executable
+from .chrome import BrowserError, BrowserSetupError, Chrome, DocumentChanged, VIEWPORT
 from .driver import BrowserIntervention, NeedUser, NoVisibleEffect, Observation, PageChanged, picture_changed, readable_url
-from .firefox import Firefox, firefox_executable
 from .login import fill_form, sign_in_origins
-from .memory import QuestionMemory
+from .memory import CourseNotes, QuestionMemory
 from .model import InvalidAction, LocalModel, ModelError
 
 
@@ -26,6 +24,7 @@ LOG = logging.getLogger(__name__)
 FAST_RECOVERY_LIMIT = 2
 DEEP_RECOVERY_LIMIT = 3
 CHROME_RECOVERY_LIMIT = 4
+AI_RETRY_SECONDS = 30
 QUIZ_CONFIRMATION = re.compile(r"\b(?:submit|submission|finish|soumettre|soumission|valider|envoyer|terminer)\b",
                                re.IGNORECASE)
 SIGN_IN_MESSAGES = {
@@ -34,18 +33,6 @@ SIGN_IN_MESSAGES = {
     "unreadable": "Windows could not read these credentials. Enter them again in the session settings.",
     "verification": "Complete the verification in Chrome, then continue automation.",
 }
-
-
-def browser_name():
-    requested = os.environ.get("CQMASTER_BROWSER", "").lower()
-    if requested in {"firefox", "chrome"}:
-        return requested.title()
-    try:
-        chrome_executable()
-    except BrowserSetupError:
-        if firefox_executable():
-            return "Firefox"
-    return "Chrome"
 
 
 class Session:
@@ -61,17 +48,15 @@ class Session:
         self.context = None
         self.manual_mode = None
         self.manual_frame = None
+        self.overview_until = 0
         self.revision = 0
         self.target = None
         self.seen_targets = set()
         self.checkpoint = mission.url
         self.progress = None
         self.cookies = []
-        self.browser_name = browser_name()
 
     def event(self, kind, value):
-        if self.browser_name == "Firefox" and kind in {"phase", "log", "warning", "error", "intervention"} and isinstance(value, str):
-            value = value.replace("Chrome", "Firefox")
         self.emit(self.mission.id, kind, value)
 
     def show_pointer(self, x, y, gesture):
@@ -80,12 +65,6 @@ class Session:
 
     async def open_browser(self):
         profile = config.DATA_DIR / "profils" / self.mission.id
-        if self.browser_name == "Firefox":
-            context = await Firefox.open(profile / "firefox", headless=True)
-            self.event("log", f"Browser version · Firefox {context.version}")
-            addon = "loaded" if os.environ.get("CQMASTER_FIREFOX_UBLOCK") == "1" else "off"
-            self.event("log", f"Firefox connected via WebDriver BiDi · uBlock Origin {addon}.")
-            return context
         context = await Chrome.open(profile, headless=True)
         with suppress(BrowserError):
             product = await context.command("Browser.getVersion")
@@ -200,11 +179,8 @@ class Session:
         if attempt < CHROME_RECOVERY_LIMIT:
             reconnect = attempt > 2
             self.event("phase", "Recovering the Chrome connection")
-            if self.browser_name == "Firefox":
-                self.event("log", "Checking the Firefox WebDriver session.")
-            else:
-                self.event("log", "Reconnecting Browser Use to Chrome." if reconnect else
-                           "Refreshing Chrome’s debugging sessions.")
+            self.event("log", "Reconnecting Browser Use to Chrome." if reconnect else
+                              "Refreshing Chrome’s debugging sessions.")
             await context.refresh_sessions(reconnect=reconnect)
             return False
         self.event("log", "Keeping the open quiz and its answers. Retrying in the same tab.")
@@ -349,11 +325,23 @@ class Session:
 
     async def preview(self, context):
         previous = None
+        clock = asyncio.get_running_loop().time
         while context.running():
-            # Automatic mode publishes the same screenshot used for the AI decision.
-            # Only manual control needs an independent stream of frames.
             if self.manual_mode is None:
-                await asyncio.sleep(.2)
+                if clock() >= self.overview_until or not self.target or self.input_lock.locked():
+                    await asyncio.sleep(.2)
+                    continue
+                # Only capture the tab already chosen by automation. Observing the
+                # overview must never switch tabs or change the model's snapshot.
+                revision = self.revision
+                with suppress(BrowserError):
+                    page = next((tab for tab in await context.tabs() if tab.target == self.target), None)
+                    if page and self.can_read_course(page.url):
+                        image = await page.screenshot()
+                        if (image and revision == self.revision and self.target == page.target
+                                and clock() < self.overview_until):
+                            self.event("preview", image)
+                await asyncio.sleep(.4)
                 continue
             with suppress(BrowserError):
                 revision = self.revision
@@ -422,8 +410,40 @@ class Session:
                     await page.click(x, y)
             return {}
 
+    async def await_decision(self, decision, observation, revision):
+        # Drop stale work during generation or while waiting for an inference slot.
+        task = asyncio.create_task(decision)
+        try:
+            while not task.done():
+                await asyncio.wait({task}, timeout=2)
+                if revision != self.revision:
+                    raise PageChanged("Control changed during analysis.")
+                if not task.done() and await observation.changed():
+                    raise PageChanged("Page changed during inference. Canceling the stale request.")
+            return task.result()
+        finally:
+            if not task.done():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def timed_wait(self, seconds, revision, label="Waiting on this page"):
+        clock = asyncio.get_running_loop().time
+        deadline = clock() + seconds
+        previous = None
+        while revision == self.revision:
+            left = deadline - clock()
+            if left <= 0:
+                return
+            if previous != ceil(left):
+                previous = ceil(left)
+                self.event("phase", f"{label} · {previous // 60}:{previous % 60:02d}")
+            await asyncio.sleep(min(.25, left))
+        raise PageChanged("Manual control interrupted the wait.")
+
     async def drive(self, context, model):
         memory = QuestionMemory(self.mission)
+        notes = CourseNotes(self.mission)
+        self.event("lessons", len(notes.entries))
         pending_key = None
         pending_since = None
         last_error = ""
@@ -445,13 +465,14 @@ class Session:
         step_limit = self.mission.max_steps
         goal_mode = self.mission.mode == "goal"
         reasoning = model.settings.reasoning
+        ai_failures = 0
         step = 1
         while goal_mode or step <= step_limit or pending_key:
             await self.gate.wait()
             revision = self.revision
             page = observation = None
             intervention = None
-            action = None
+            action = review = None
             screen = fingerprint = None
             matching = False
             recovering = asked_model = False
@@ -554,16 +575,41 @@ class Session:
                     effort = "low" if observation.has_question() else "none"
                     if review:
                         effort = review[0]
-                    if recovering:
-                        effort = "xhigh"
-                self.event("phase", {"none": "Analyzing the page", "low": "Analyzing with low reasoning",
-                                     "xhigh": "Analyzing with xhigh reasoning"}[effort])
+                    elif recovering:
+                        effort = "low"
+                subject = observation.active_question()
+                if review:
+                    phase = "Reviewing the proposed answer"
+                elif recovering:
+                    phase = "Checking other available actions"
+                elif subject:
+                    phase = f"Analyzing {subject}"
+                elif observation.has_question():
+                    phase = "Checking the question and choices"
+                else:
+                    phase = "Reading the lesson and planning the next action"
+                self.event("phase", phase)
                 if review:
                     self.event("log", f"{review[1]['reason']} · requesting {effort} reasoning.")
                 elif recovering:
                     self.event("log", f"Repeated actions made no progress · requesting {effort} reasoning.")
                 drag_rejected = screen in rejected_drags
                 context_data = {"mode": self.mission.mode, "goal": goal, "recentHistory": list(history), "areas": frames}
+                if goal_mode and not pending_key:
+                    readings = [data for _, _, data in observation.readings.values()]
+                    query = []
+                    for data in readings:
+                        choices = [item["label"] for item in data["controls"] if item["visible"]
+                                   and item["kind"] in {"radio", "checkbox", "option", "select"}]
+                        if choices or data["matching"] or data["activeQuestion"]:
+                            query.extend(data["prompt"][-6:] or [data["text"][:900]])
+                            query.extend(choices)
+                    if query:
+                        if matches := notes.relevant(" ".join(query)):
+                            context_data["courseNotes"] = matches
+                            self.event("log", f"Consulting {len(matches)} relevant lesson excerpts.")
+                    elif notes.remember(row for data in readings for row in data["excerpts"]):
+                        self.event("lessons", len(notes.entries))
                 if records:
                     context_data["questionMemory"] = records[-12:]
                 if review:
@@ -577,8 +623,12 @@ class Session:
                 asked_model = True
                 review_request = None
                 started = clock()
-                action = await model.decide(context_data, image, retry_note, step=step, effort=effort,
-                                            illustrations=illustrations)
+                decision = model.decide(context_data, image, retry_note, step=step, effort=effort,
+                                        illustrations=illustrations)
+                action = await self.await_decision(decision, observation, revision)
+                if ai_failures:
+                    self.event("ai", ("success", f"AI recovered after {ai_failures} failed request(s)."))
+                    ai_failures = 0
                 LOG.info("[%s] AI decision %.0f ms action=%s", self.mission.id,
                          (clock() - started) * 1000, action["action"])
                 await self.gate.wait()
@@ -586,6 +636,10 @@ class Session:
                     continue
                 if (await self.active_page(context))[0] != page or await observation.changed():
                     raise PageChanged("The question changed during analysis. Reading it again.")
+                if action["action"] in {"click", "choose"}:
+                    control = observation.get_target(action.get("target"))[-1]
+                    if control.get("disabled"):
+                        raise InvalidAction("This control is disabled. Check the visible prerequisites.")
                 action = observation.resolve_submission(action)
                 kind = action["action"]
                 progress = action.get("progress")
@@ -611,8 +665,10 @@ class Session:
                     deliberated.append(question)
                 elif answer and reasoning == "auto":
                     needs_review = action.get("needs_review") is True and screen not in reviewed
-                    before_submit = submit and question not in deliberated and observation.has_selected_answer()
+                    before_submit = (not goal_mode and submit and question not in deliberated
+                                     and observation.has_selected_answer())
                     if before_submit or needs_review or effort == "none":
+                        self.event("log", f"Step {step} · proposal held for review before any browser input.")
                         level = "xhigh" if before_submit or needs_review else "low"
                         reason = ("Recheck the question and selected answer before submitting." if before_submit else
                                   "The model flagged an uncertain answer." if needs_review else
@@ -636,6 +692,23 @@ class Session:
                         self.event("log", "Matching exercise · selecting a category and its possibility.")
                     elif drag_rejected:
                         raise InvalidAction(self.recovery_hint(failures, matching, True))
+                if kind == "wait" and "seconds" in action:
+                    fingerprint = self.signature(frames, {"action": "wait"})
+                    if repeat.count(fingerprint) >= 2:
+                        raise InvalidAction("Already waited twice on this screen. Check playback or try another action.")
+                    await observation.close()
+                    observation = None
+                    seconds = action["seconds"]
+                    self.event("log", f"Staying on the page for {seconds}s before checking again.")
+                    await self.timed_wait(seconds, revision)
+                    repeat.append(fingerprint)
+                    history.append({"action": "wait", "seconds": seconds, "note": note,
+                                    "observedResult": "Time elapsed. Verify completion on the current page."})
+                    failures = action_failures = 0
+                    retry_note = ""
+                    attempts.clear()
+                    step += 1
+                    continue
                 delayed = self.mission.answer_delay and submit
                 if delayed:
                     await self.delay_submission(revision)
@@ -689,8 +762,8 @@ class Session:
                                 await asyncio.gather(dispatch, return_exceptions=True)
                     else:
                         await observation.act(action, lambda: revision == self.revision)
-                    LOG.info("[%s] browser action %s %.0f ms question=%s", self.mission.id, kind,
-                             (clock() - started) * 1000, key)
+                    LOG.info("[%s] browser action %s %.0f ms question=%s target=%s", self.mission.id, kind,
+                             (clock() - started) * 1000, key, action.get("target"))
                     if answer and not submit and kind != "drag":
                         memory.record(key, {"action": kind, "choices": choices})
                     if submit and revision == self.revision and await self.confirm_submission(page, submission_pending):
@@ -740,10 +813,22 @@ class Session:
                 attempts.clear()
                 retry_note = ""
             except ModelError as exc:
-                if not recovering:
-                    raise
-                self.event("warning", str(exc))
-                intervention = "The AI request failed during recovery. You can take over this page in the Chrome panel."
+                if revision != self.revision:
+                    continue
+                ai_failures += 1
+                self.event("ai", ("warning", f"{exc} Retry #{ai_failures} in {AI_RETRY_SECONDS}s."))
+                # The queue slot is already free. Release the old page snapshot and
+                # retry the same step from a fresh read, never replay a browser action.
+                if review:
+                    review_request = (revision, screen, *review)
+                deadline = clock() + AI_RETRY_SECONDS
+                await observation.close()
+                observation = None
+                try:
+                    await self.timed_wait(deadline - clock(), revision, f"AI retry #{ai_failures}")
+                except PageChanged:
+                    ai_failures = 0
+                continue
             except BrowserError as exc:
                 if revision != self.revision:
                     continue
@@ -757,7 +842,7 @@ class Session:
                 else:
                     action_failures += 1
                     technical_attempt = action_failures
-                LOG.warning("[%s] %s %s failed (attempt %s): %s", self.mission.id, self.browser_name, "read" if reading else "interaction",
+                LOG.warning("[%s] Chrome %s failed (attempt %s): %s", self.mission.id, "read" if reading else "interaction",
                             technical_attempt, exc)
                 self.event("warning", str(exc))
             except InvalidAction as exc:
@@ -878,6 +963,14 @@ class Runtime:
     def set_parallel_requests(self, limit):
         self.dispatch(self.ai_queue.set_limit, limit)
 
+    def watch_previews(self, visible):
+        # A short lease stops captures even if the desktop view disappears.
+        def update():
+            deadline = self.loop.time() + 2
+            for key, session in self.sessions.items():
+                session.overview_until = deadline if key in visible else 0
+        self.dispatch(update)
+
     async def discover(self, settings):
         def log(level, text):
             self.emit(None, "ai", (level, text))
@@ -939,7 +1032,7 @@ class Runtime:
         if command == "lock" and session.manual_mode == "login" and session.lock is not None:
             session.lock.set()
         if command == "pause" and session.context and session.manual_mode is None:
-            session.set_manual("paused", "You control Chrome. Select Resume automation when ready.")
+            session.set_manual("paused", "You control Chrome. Select Resume AI when ready.")
             session.event("log", "Automation paused for manual browser control.")
         if command == "resume" and session.manual_mode == "paused":
             self.loop.create_task(self._resume(session))

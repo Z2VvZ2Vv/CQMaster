@@ -7,16 +7,15 @@ from tempfile import TemporaryDirectory
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 from urllib.parse import parse_qs, urlsplit
 
 from cqmaster import config
 from cqmaster.ai_queue import AIQueue
 from cqmaster.chrome import BrowserError, Chrome, Tab
-from cqmaster.driver import Observation
-from cqmaster.firefox import firefox_executable
-from cqmaster.model import LocalModel, ModelError
-from cqmaster.memory import QuestionMemory
+from cqmaster.driver import Observation, PageChanged
+from cqmaster.model import LocalModel, ModelError, action_format, decode_action
+from cqmaster.memory import CourseNotes, QuestionMemory
 from cqmaster.model import InvalidAction
 from cqmaster.login import default_sign_in, protect, sign_in_origins
 from cqmaster.runtime import CHROME_RECOVERY_LIMIT, Runtime, Session
@@ -38,7 +37,30 @@ class Fixture(BaseHTTPRequestHandler):
     def do_GET(self):
         parts = urlsplit(self.path)
         path, query = parts.path, parse_qs(parts.query)
-        if path == "/v1/models":
+        if path in {"/index.html", "/app.js", "/style.css"}:
+            asset = Path(__file__).resolve().parents[1] / "cqmaster" / "desktop" / path[1:]
+            self.reply(asset.read_text(encoding="utf-8"), kind={
+                ".html": "text/html; charset=utf-8", ".css": "text/css", ".js": "text/javascript; charset=utf-8",
+            }[asset.suffix])
+        elif path == "/retry-stream":
+            self.reply("<main>Retry fixture complete</main>")
+        elif path in {"/live-a", "/live-b"}:
+            color = "#c8ebf8" if path == "/live-a" else "#f8dfc8"
+            self.reply(f"""<body style="background:{color};font:30px Segoe UI;padding:7%">
+                <h1>Live lesson {path[-1].upper()}</h1>
+                <div style="background:#355785;height:75px;width:20%"></div>
+                <script>let n = 0; setInterval(() => {{
+                    document.querySelector('div').style.width = (20 + (++n % 70)) + '%';
+                }}, 200)</script>""")
+        elif path == "/course-notes":
+            self.reply("""<main><h1>1.7.6 Cloud</h1>
+                <p>Les services de cloud hybride combinent des ressources publiques et privées.</p>
+                <p hidden>Contenu invisible qui ne doit pas être conservé dans les notes du cours.</p>
+                <video width="160" height="90"></video><a href="/lesson-question">Continuer</a></main>""")
+        elif path == "/lesson-question":
+            self.reply("""<main><h1>Question 1</h1><p>Quel cloud utilise des ressources privées et publiques ?</p>
+                <label><input type="radio">Hybride</label><p>Test de mémoire terminé</p></main>""")
+        elif path == "/v1/models":
             self.server.models_requested.set()
             self.server.release_models.wait(timeout=8)
             self.reply('{"data":[{"id":"qwen-test"}]}', kind="application/json")
@@ -392,7 +414,31 @@ class Fixture(BaseHTTPRequestHandler):
         def click(label):
             return {"action": "click", "target": find(label)["id"]}
 
-        if "Ouvrir le quiz de raisonnement" in text:
+        if "Retry fixture" in text:
+            self.server.stream_requests.append((time.monotonic(), text))
+            attempt = len(self.server.stream_requests)
+            if attempt <= self.server.failures_before_success:
+                # Even a complete-looking action must be discarded on stream failure.
+                partial = {"choices": [{"delta": {"content": json.dumps({"action": "click", "target": 1})}}]}
+                if attempt == 2:
+                    self.send_error(503)
+                else:
+                    stream = "data: " + json.dumps(partial) + "\n\n"
+                    if attempt != 3:
+                        stream += 'data: {"error":{"message":"server unavailable"}}\n\n'
+                    self.reply(stream, kind="text/event-stream")
+                return
+            action = {"action": "done", "evidence": "Retry fixture complete"}
+        elif "Live lesson" in text:
+            self.server.live_requests.append(text)
+            action = {"action": "wait", "seconds": 300}
+        elif "1.7.6 Cloud" in text:
+            self.server.lesson_requests.append((time.monotonic(), data))
+            action = {"action": "wait", "seconds": 1} if not data["recentHistory"] else click("Continuer")
+        elif "Test de mémoire terminé" in text:
+            self.server.lesson_requests.append((time.monotonic(), data))
+            action = {"action": "done", "evidence": "Test de mémoire terminé"}
+        elif "Ouvrir le quiz de raisonnement" in text:
             self.server.reasoning_requests.append((data, request.get("chat_template_kwargs")))
             action = click("Ouvrir le quiz de raisonnement")
         elif "Quiz de raisonnement réussi" in text:
@@ -509,6 +555,49 @@ class Fixture(BaseHTTPRequestHandler):
                        kind="application/json")
 
 
+class DecisionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_wait_validation_and_manual_interrupt(self):
+        for value in (0, -5, True, 1.5, "12", 3601):
+            with self.assertRaises(ModelError):
+                decode_action(json.dumps({"action": "wait", "seconds": value}))
+        session = Session(config.Mission("Test", "https://example.org"), lambda *_: None)
+        task = asyncio.create_task(session.timed_wait(3600, session.revision))
+        await asyncio.sleep(.01)
+        session.set_manual("paused")
+        with self.assertRaises(PageChanged):
+            await asyncio.wait_for(task, 1)
+
+    def test_require_enabled_current_targets(self):
+        controls = [{"id": 69, "disabled": True}, {"id": 73}, {"id": 80, "options": [{"index": 0}]}]
+        for goal in (False, True):
+            branches = action_format(goal, controls)["json_schema"]["schema"]["anyOf"]
+            actions = {b["properties"]["action"]["enum"][0]: b for b in branches}
+            for name, ids in (("click", [73, 80]), ("choose", [80])):
+                self.assertEqual(actions[name]["properties"]["target"]["enum"], ids)
+                self.assertIn("target", actions[name]["required"])
+                self.assertEqual(goal, "progress" in actions[name]["required"])
+        for payload in ('{"action":"click","answer":"Envoyer"}', '{"action":"click","target":true}'):
+            with self.assertRaisesRegex(ModelError, "target"):
+                decode_action(payload)
+
+    async def test_cancel_stale_inference(self):
+        session = Session(config.Mission("Test", "https://example.org"), lambda *_: None)
+        observation = AsyncMock()
+        observation.changed.return_value = True
+        pending = asyncio.Event()
+        canceled = asyncio.Event()
+
+        async def generate():
+            try:
+                await pending.wait()
+            finally:
+                canceled.set()
+
+        with self.assertRaises(PageChanged):
+            await asyncio.wait_for(session.await_decision(generate(), observation, session.revision), 5)
+        self.assertTrue(canceled.is_set())
+
+
 class SessionSettings(unittest.TestCase):
     def test_reasoning_setting_round_trips_and_defaults_for_existing_config(self):
         with TemporaryDirectory() as folder, patch.object(config, "DATA_DIR", Path(folder)):
@@ -578,7 +667,7 @@ class DesktopFlow(unittest.IsolatedAsyncioTestCase):
     @classmethod
     def setUpClass(cls):
         harness = cls.enterClassContext(TemporaryDirectory())
-        cls.enterClassContext(patch.dict(os.environ, {"BH_HOME": harness, "CQMASTER_BROWSER": os.environ.get("CQMASTER_TEST_BROWSER", "chrome")}))
+        cls.enterClassContext(patch.dict(os.environ, {"BH_HOME": harness}))
 
     async def asyncSetUp(self):
         tmp = self.enterContext(TemporaryDirectory())
@@ -609,6 +698,195 @@ class DesktopFlow(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         await asyncio.to_thread(self.server.shutdown)
         self.server.server_close()
+
+    async def test_stream_failure_retries_without_spending_steps(self):
+        self.server.stream_requests = []
+        self.server.failures_before_success = 7
+        job = config.Mission("Retry", self.address + "/retry-stream", mode="auto", max_steps=1)
+        queue = AIQueue(1, lambda _: None)
+        events = []
+        session = Session(job, lambda _, kind, value: events.append((kind, value)) if kind != "preview" else None,
+                          queue)
+        waits = []
+
+        async def fast_wait(seconds, revision, label):
+            self.assertFalse(queue.active)
+            self.assertFalse(session.input_lock.locked())
+            self.assertTrue(28 < seconds <= 30)
+            waits.append(label)
+            if len(waits) == 1:
+                page, _ = await session.active_page(session.context)
+                await page.command("Runtime.evaluate", {"expression":
+                    "document.querySelector('main').append(' updated')"})
+
+        with patch.object(session, "timed_wait", fast_wait):
+            await asyncio.wait_for(session.run(self.settings, False), 75)
+        self.assertEqual(events[-1], ("state", "done"), events)
+        self.assertEqual(waits, [f"AI retry #{n}" for n in range(1, 8)])
+        self.assertEqual(len(self.server.stream_requests), 8)
+        self.assertIn("updated", self.server.stream_requests[1][1])
+        self.assertEqual({value[0] for kind, value in events if kind == "step"}, {1})
+        self.assertFalse(any(kind == "pointer" for kind, _ in events))
+
+    async def test_stream_retry_after_thirty_seconds(self):
+        self.server.stream_requests = []
+        self.server.failures_before_success = 1
+        job = config.Mission("Reconnect", self.address + "/retry-stream", mode="auto", max_steps=1)
+        events = []
+        session = Session(job, lambda _, kind, value: events.append((kind, value)) if kind != "preview" else None)
+        await asyncio.wait_for(session.run(self.settings, False), 90)
+        self.assertEqual(events[-1], ("state", "done"), events)
+        first, second = self.server.stream_requests
+        self.assertGreaterEqual(second[0] - first[0], 30)
+        self.assertIn(("phase", "AI retry #1 · 0:01"), events)
+        self.assertEqual([value[0] for kind, value in events if kind == "step"], [1, 1])
+
+    async def test_stream_retry_countdown_stops_immediately(self):
+        self.server.stream_requests = []
+        self.server.failures_before_success = 1
+        job = config.Mission("Stop retry", self.address + "/retry-stream")
+        started = asyncio.Event()
+
+        def watch(_, kind, value):
+            if kind == "phase" and value.startswith("AI retry #1"):
+                started.set()
+
+        session = Session(job, watch)
+        task = asyncio.create_task(session.run(self.settings, False))
+        try:
+            await asyncio.wait_for(started.wait(), 40)
+            self.assertTrue(session.context.running())
+        finally:
+            task.cancel()
+            await asyncio.wait_for(task, 15)
+        self.assertEqual(len(self.server.stream_requests), 1)
+
+    async def test_live_session_tiles_during_wait(self):
+        self.server.live_requests = []
+        jobs = [config.Mission(key, self.address + "/live-" + key) for key in ("a", "b")]
+        config.save_config(self.settings, jobs)
+        desktop = Desktop()
+        try:
+            for index, job in enumerate(jobs):
+                self.assertEqual(desktop.control(job.id, "start"), {})
+                async with asyncio.timeout(35):
+                    while len(self.server.live_requests) <= index:
+                        current = desktop.state(job.id, -1)
+                        self.assertNotEqual(current["sessions"][index]["state"], "blocked", current["detail"]["logs"])
+                        await asyncio.sleep(.2)
+            versions = {job.id: -1 for job in jobs}
+            seen = {job.id: set() for job in jobs}
+            async with asyncio.timeout(90):
+                while min(map(len, seen.values())) < 2:
+                    data = desktop.state(None, -1, visible=versions)
+                    for key, frame in data["previews"].items():
+                        self.assertGreater(frame["version"], versions[key])
+                        versions[key] = frame["version"]
+                        seen[key].add(frame["jpeg"])
+                    self.assertFalse(any(row["state"] == "blocked" for row in data["sessions"]))
+                    await asyncio.sleep(.2)
+            self.assertTrue(seen[jobs[0].id].isdisjoint(seen[jobs[1].id]))
+            self.assertEqual(len(self.server.live_requests), 2)
+            self.assertFalse(desktop.state(None, -1)["previews"])
+            await asyncio.sleep(.6)
+            self.assertTrue(all(not session.overview_until for session in desktop._runtime.sessions.values()))
+        finally:
+            await asyncio.to_thread(desktop._close)
+            desktop._runtime.thread.join(3)
+            desktop._runtime.loop.close()
+
+    async def test_session_workspace_at_high_dpi(self):
+        job = config.Mission("Cours", self.address + "/index.html")
+        context = await Session(job, lambda *_: None).open_browser()
+        try:
+            tab = await context.initial_tab()
+            await tab.goto(job.url)
+
+            async def evaluate(expression):
+                reply = await tab.command("Runtime.evaluate", {"expression": expression, "returnByValue": True,
+                                                               "awaitPromise": True})
+                self.assertNotIn("exceptionDetails", reply)
+                return reply["result"].get("value")
+
+            await evaluate("""(async () => {
+                if (document.readyState !== 'complete') await new Promise(resolve => addEventListener('load', resolve));
+                api = {state: async (id, image, activity, show) => ({
+                    build: "v2.1", browserName: "Chrome", goals: {}, settings: {model: "local"},
+                    sessions: [{id:"test",name:"Cisco Geo",mode:"goal",goal:"Read",host:"localhost",state:"running",progressPercent:26},
+                               {id:"test2",name:"English",mode:"auto",host:"localhost",state:"done"}],
+                    ai: {active:[{owner:"test",startedAt:1}],waiting:[],now:3},
+                    detail: {step:[4,150],phase:"Reading",logs:[],lastNote:"Question 3",turns:show ?
+                        [{step:4,status:"Receiving",reasoning:"Details here",effort:"low"}] : []}
+                })};
+                await refresh();
+            })()""")
+            self.assertEqual(await evaluate("""(async () => {
+                const list = $('session-list');
+                const result = [$('overview-view').hidden, list.children.length, list.querySelector('progress').value];
+                const img = list.querySelector('.live-screen img');
+                const jpeg = document.createElement('canvas').toDataURL('image/jpeg').split(',')[1];
+                updatePreviews({test:{version:5,jpeg}});
+                await img.decode();
+                result.push(img.hidden, visiblePreviews()?.test, list.querySelectorAll('.live-screen img').length);
+                $('session-search').value = 'cisco';
+                $('session-search').dispatchEvent(new Event('input'));
+                result.push(list.children.length);
+                $('state-filter').value = 'done';
+                $('state-filter').dispatchEvent(new Event('change'));
+                result.push($('no-results').hidden);
+                $('reset-search').click();
+                result.push(list.children.length);
+                list.firstChild.click();
+                return result;
+            })()"""), [False, 2, 26, False, 5, 1, 1, False, 2])
+            for width, height, dpi in ((1280, 670, 3), (850, 430, 3), (640, 345, 3), (1050, 610, 1)):
+                await tab.command("Emulation.setDeviceMetricsOverride", {
+                    "width": width, "height": height, "deviceScaleFactor": dpi, "mobile": False})
+                result = await evaluate("""(() => {
+                    resizeWorkspace();
+                    const box = document.querySelector('.shell').getBoundingClientRect();
+                    return [Math.round(box.height), $('workspace').scrollWidth - $('workspace').clientWidth,
+                        $('ai-indicator').classList.contains('busy'), $('reasoning-panel').open,
+                        $('ai-turns').textContent, $('ai-phase').textContent, $('session-view').hidden];
+                })()""")
+                self.assertEqual(result, [height, 0, True, False, "", "Reading · 2s", False])
+            self.assertIn("Details here", await evaluate("""(async () => {
+                $('reasoning-panel').open = true; await refresh(); return $('ai-turns').textContent;
+            })()"""))
+            manual = await evaluate("""(() => {
+                const m = session();
+                m.state = 'paused';
+                renderViews(m);
+                renderSession(m, {logs:[],turns:[],browser:{token:'x',target:'t',tabs:[{id:'t',label:'localhost'}]}},
+                    {active:[],waiting:[]});
+                const toolbar = $('browser-toolbar');
+                return [toolbar.hidden, !!toolbar.querySelector('[data-do=resume]'),
+                    getComputedStyle(document.querySelector('.context-col')).display,
+                    $('chrome-surface').getBoundingClientRect().bottom <= innerHeight,
+                    toolbar.scrollWidth <= toolbar.clientWidth];
+            })()""")
+            self.assertEqual(manual, [False, True, "none", True, True])
+        finally:
+            await context.close()
+
+    async def test_timed_wait_and_lesson_recall(self):
+        self.server.lesson_requests = []
+        job = config.Mission("Cours", self.address + "/course-notes")
+        events = []
+        session = Session(job, lambda _, kind, value: events.append((kind, value)) if kind != "preview" else None)
+        await asyncio.wait_for(session.run(self.settings, False), 45)
+        self.assertEqual(events[-1], ("state", "done"), events)
+        first, second, quiz = self.server.lesson_requests
+        self.assertGreaterEqual(second[0] - first[0], 1)
+        self.assertFalse(first[1]["areas"][0]["videos"][0]["playing"])
+        self.assertEqual(second[1]["recentHistory"][0]["seconds"], 1)
+        self.assertNotIn("recovery", second[1])
+        notes = CourseNotes(job)
+        self.assertEqual(len(notes.entries), 1)
+        self.assertEqual(quiz[1]["courseNotes"], notes.entries)
+        self.assertEqual(notes.entries[0]["section"], "1.7.6 Cloud")
+        self.assertEqual(CourseNotes(config.Mission("Autre", job.url)).entries, [])
+        self.assertEqual(CourseNotes(config.Mission("Autre", job.url + "/other", id=job.id)).entries, [])
 
     async def test_parallel_profiles_modes_and_evidence(self):
         self.server.barrier = threading.Barrier(2)
@@ -666,6 +944,17 @@ class DesktopFlow(unittest.IsolatedAsyncioTestCase):
                          ["off", "low", "low", "xhigh", "xhigh", "low"])
         self.assertEqual(requests[4][0]["answerReview"]["feedback"], ["réponse incorrecte."])
         self.assertNotIn("answerReview", requests[5][0])
+
+    async def test_goal_reviews_rejected_answer_without_extra_submission_turn(self):
+        mission = config.Mission("Goal", self.address + "/raisonnement", mode="goal")
+        events = []
+        session = Session(mission, lambda _, kind, value: events.append((kind, value)) if kind != "preview" else None)
+        await asyncio.wait_for(session.run(self.settings, False), 45)
+        self.assertEqual(events[-1], ("state", "done"), events)
+        requests = self.server.reasoning_requests
+        self.assertEqual([opts["reasoning_effort"] for _, opts in requests],
+                         ["off", "low", "low", "xhigh", "low"])
+        self.assertIn("feedback", requests[3][0]["answerReview"])
 
     async def test_manual_reasoning_levels_apply_to_every_request(self):
         for effort in ("low", "xhigh"):
@@ -779,7 +1068,7 @@ class DesktopFlow(unittest.IsolatedAsyncioTestCase):
             return await harness(chrome, request, **kwargs)
 
         mission = config.Mission("Evaluation fallback", self.address + "/cases", mode="auto", max_steps=8)
-        with patch.dict(os.environ, {"CQMASTER_BROWSER": "chrome"}), patch.object(Chrome, "harness", unstable):
+        with patch.object(Chrome, "harness", unstable):
             session = Session(mission, lambda _, kind, value: events.append((kind, value)) if kind != "preview" else None)
             await asyncio.wait_for(session.run(self.settings, False), 75)
         self.assertIn("Runtime.evaluate", requests)
@@ -910,21 +1199,6 @@ class DesktopFlow(unittest.IsolatedAsyncioTestCase):
                             for kind, value in events))
         self.assertTrue(any(kind == "turn" and value["answer"] == "Fruits → Pomme, Légumes → Carotte"
                             for kind, value in events))
-
-    async def test_firefox_continues_in_embedded_quiz_frames(self):
-        if not firefox_executable():
-            self.skipTest("Firefox is not available")
-        with patch.dict(os.environ, {"CQMASTER_BROWSER": "firefox"}):
-            await self.test_offscreen_matching_batch_and_live_ai()
-            self.server.batch_requests.clear()
-            events = []
-            mission = config.Mission("Confirmation Firefox", self.address + "/soumettre-iframe", max_steps=8,
-                                     extra_sites=f"http://localhost:{self.server.server_port}")
-            session = Session(mission, lambda _, kind, value: events.append((kind, value)) if kind != "preview" else None)
-            await asyncio.wait_for(session.run(self.settings, False), 45)
-        self.assertTrue(any(kind == "log" and "Firefox connected via WebDriver BiDi" in text for kind, text in events))
-        self.assertIn(("log", "Confirmed the quiz submission in Firefox."), events)
-        self.assertEqual(events[-1], ("state", "done"), events)
 
     async def test_replaced_unchecked_choice_is_not_success(self):
         mission = config.Mission("Replacement", self.address + "/replaced-choice")

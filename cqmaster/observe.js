@@ -149,7 +149,8 @@
         if (disabled && !submit) continue;
         if (questionScope && questionChoice && !inside(questionScope, el) && !onScreen) continue;
         const quizControl = drag || drop || ["select", "radio", "checkbox", "option", "combobox", "switch"].includes(kind);
-        const priority = (onScreen ? 8 : 0) + (submit ? 12 : side ? 6 : quizControl ? 4 : 0);
+        // Keep clipped quiz choices ahead of long navigation menus when the list is capped.
+        const priority = (onScreen ? 8 : 0) + (submit ? 12 : side ? 10 : quizControl ? 9 : 0);
         candidates.push({el, active, onScreen, label: side ? choiceLabel(el) || label : label, kind, drag, drop, side,
             submit, disabled, priority});
     }
@@ -189,6 +190,32 @@
     const text = [body.trim().slice(0, 6500), ...displayedValues].join("\n").slice(0, 8500);
     const activeQuestion = heading ? compact(heading.textContent, 60) : null;
     if (comparisonOnly) return {data: {auth, controls, images, text, activeQuestion}};
+
+    const videos = all('video').filter(visible).slice(0, 4).map(video => ({
+        playing: !video.paused && !video.ended, ended: video.ended,
+        remainingSeconds: Number.isFinite(video.duration) && video.playbackRate > 0
+            ? Math.ceil(Math.max(0, video.duration - video.currentTime) / video.playbackRate) : null,
+    }));
+    const excerpts = [];
+    if (!auth && !heading && !columns && !controls.some(item =>
+        item.visible && (item.kind === 'radio' || item.kind === 'checkbox'))) {
+        let section = compact(document.title, 120);
+        for (const el of read('h1,h2,h3,h4,[role=heading],p,li,tr,dd')) {
+            if (el.closest('nav,aside,header,footer,form,dialog,[role=dialog],[role=navigation],[aria-hidden=true],[contenteditable]') ||
+                !visible(el)) continue;
+            if (el.matches('h1,h2,h3,h4,[role=heading]')) {
+                section = compact(el.innerText, 120) || section;
+                continue;
+            }
+            if (!el.closest('main,article,section,[role=main]') && window === window.top &&
+                !/^\d+\.\d+/.test(section)) continue;
+            if (!hit(el, el.getBoundingClientRect())) continue;
+            const passage = compact(el.innerText, 700);
+            if (passage.length < 45 || /@|https?:\/\/|password|mot de passe/i.test(passage)) continue;
+            excerpts.push({section, passage});
+            if (excerpts.length === 8) break;
+        }
+    }
 
     const root = document.scrollingElement;
     const scrollElements = [];
@@ -241,6 +268,7 @@
     return {
         elements, scrollElements, figures,
         data: {auth, controls, matching: Boolean(columns), progress, scrollRegions, feedback, prompt, activeQuestion,
+            videos, excerpts,
             questionId: questionIds.length === 1 ? questionIds[0] : null,
             headings: all('h1,h2,h3,h4,legend,[role=heading]').filter(visible)
                 .map(el => name(el)).slice(0, 60),
