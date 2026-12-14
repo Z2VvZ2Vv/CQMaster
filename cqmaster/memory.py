@@ -23,16 +23,25 @@ class QuestionMemory:
 
     def __init__(self, mission):
         self.path = config.DATA_DIR / "profils" / mission.id / "questions.json"
+        self.offsets = {}
         try:
             self.records = json.loads(self.path.read_text(encoding="utf-8"))
         except FileNotFoundError:
             self.records = {}
 
+    def reset_context(self):
+        # Keep the submission journal intact, including across restarts.
+        self.offsets = {key: len(rows) for key, rows in self.records.items()}
+
+    def recent(self, key):
+        rows = self.records.get(key, [])
+        return rows[max(self.offsets.get(key, 0), len(rows) - 12):]
+
     def record(self, key, event):
         if not key:
             return
         entries = self.records.setdefault(key, [])
-        if entries and entries[-1] == event:
+        if len(entries) > self.offsets.get(key, 0) and entries[-1] == event:
             return
         entries.append(event)
         self.path.parent.mkdir(parents=True, exist_ok=True)

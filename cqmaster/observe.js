@@ -93,6 +93,9 @@
         return compact(copy.textContent, 230) || label;
     };
     const submitLabel = /^(?:valider|soumettre|envoyer|confirmer|submit|confirm|check|vérifier|terminer|finish|send)(?:\s|$|[.!?])/i;
+    // Some quiz players append live accessibility text to the button label.
+    // Keep availability in the disabled flag so enabling it preserves its ID.
+    const disabledHint = /\s+This button is disabled at the moment\.?$/i;
     const elementsToRead = new Set(all(selector));
     if (columns) {
         const rows = new Set();
@@ -145,13 +148,14 @@
         const submit = el.matches('button[type=submit],input[type=submit],input[type=image]') ||
             (["button", "a", "link"].includes(kind) && submitLabel.test(label)) ||
             (el.tagName === "BUTTON" && el.type === "submit" && el.form);
-        const disabled = el.matches(':disabled,[aria-disabled=true]');
+        const disabled = el.matches(':disabled,[aria-disabled=true]') || (submit && disabledHint.test(label));
         if (disabled && !submit) continue;
         if (questionScope && questionChoice && !inside(questionScope, el) && !onScreen) continue;
         const quizControl = drag || drop || ["select", "radio", "checkbox", "option", "combobox", "switch"].includes(kind);
         // Keep clipped quiz choices ahead of long navigation menus when the list is capped.
         const priority = (onScreen ? 8 : 0) + (submit ? 12 : side ? 10 : quizControl ? 9 : 0);
-        candidates.push({el, active, onScreen, label: side ? choiceLabel(el) || label : label, kind, drag, drop, side,
+        const caption = submit ? label.replace(disabledHint, "") : side ? choiceLabel(el) || label : label;
+        candidates.push({el, active, onScreen, label: caption, kind, drag, drop, side,
             submit, disabled, priority});
     }
     candidates.sort((a, b) => b.priority - a.priority);
@@ -190,7 +194,8 @@
         .map(el => compact(el.value, 700)).filter(Boolean);
     const images = read('img').filter(el => visible(el) && el.width >= 160 && el.height >= 100)
         .map(el => el.currentSrc || el.src).slice(0, 12);
-    const text = [body.trim().slice(0, 6500), ...displayedValues].join("\n").slice(0, 8500);
+    const quizText = body.replace(/(soumettre|submit|valider|envoyer)\s+This button is disabled at the moment\.?/gi, "$1");
+    const text = [quizText.trim().slice(0, 6500), ...displayedValues].join("\n").slice(0, 8500);
     const activeQuestion = heading ? compact(heading.textContent, 60) : null;
     if (comparisonOnly) return {data: {auth, controls, images, text, activeQuestion}};
 
@@ -223,16 +228,50 @@
     const root = document.scrollingElement;
     const scrollElements = [];
     const scrollRegions = [];
-    for (const el of new Set([root, ...read('main,section,article,div,[role=region],[style]')])) {
+    // The visible question is often one card inside the scrolling list.
+    // Include its parents, even outside the text scope or across a shadow root.
+    const parentOf = el => el.parentElement || el.getRootNode().host;
+    const panels = new Set([root, ...read('main,section,article,div,[role=region],[style]')]);
+    for (const start of [heading, questionScope, ...elements.map(item => item.active)]) {
+        for (let el = start; el; el = parentOf(el)) panels.add(el);
+    }
+    for (const el of panels) {
         if (!el || el.scrollHeight <= el.clientHeight + 8 || !visible(el) ||
-            (el !== root && !/auto|scroll|overlay/.test(getComputedStyle(el).overflowY))) continue;
+            (el !== root && (!/auto|scroll|overlay/.test(getComputedStyle(el).overflowY) ||
+                el.closest('[hidden],[inert],[aria-hidden=true]')))) continue;
         const box = el.getBoundingClientRect();
-        if (el !== root && (box.width < 100 || box.height < 80 || box.bottom <= 0 || box.top >= innerHeight)) continue;
+        const height = el === root ? innerHeight :
+            Math.min(el.clientHeight, Math.min(innerHeight, box.bottom) - Math.max(0, box.top));
+        if (el !== root && (box.width < 80 || height < 48 || box.right <= 0 || box.left >= innerWidth)) continue;
         const choices = elements.filter(({active}) => inside(el, active)).length;
         scrollElements.push(el);
         scrollRegions.push({label: compact(el.getAttribute("aria-label") || el.getAttribute("title"), 80),
             position: Math.round(el.scrollTop), remaining: Math.round(el.scrollHeight - el.clientHeight - el.scrollTop),
-            choices});
+            choices, height: Math.round(height), page: el === root, answers: 0});
+    }
+    // Attribute answers to their closest panel. Otherwise the page always
+    // wins because it also contains every menu and navigation link.
+    const byElement = new Map(scrollElements.map((el, i) => [el, scrollRegions[i]]));
+    const nearestPanel = start => {
+        for (let el = start; el; el = parentOf(el)) {
+            if (byElement.has(el)) return byElement.get(el);
+        }
+    };
+    const scrollIndexAt = (x, y) => {
+        let hit = document.elementFromPoint(x, y);
+        while (hit?.shadowRoot) {
+            const inner = hit.shadowRoot.elementFromPoint(x, y);
+            if (!inner || inner === hit) break;
+            hit = inner;
+        }
+        return scrollRegions.indexOf(nearestPanel(hit));
+    };
+    const activePanel = nearestPanel(heading);
+    if (activePanel) activePanel.currentQuestion = true;
+    for (const [index, {active, control}] of elements.entries()) {
+        if (!control.matches(answerSelector) && !controls[index].matchSide) continue;
+        const panel = nearestPanel(active);
+        if (panel) panel.answers++;
     }
     const progress = all('progress,[role=progressbar]').filter(visible)
         .slice(0, 16).map(el => ({
@@ -269,7 +308,7 @@
         }
     }
     return {
-        elements, scrollElements, figures,
+        elements, scrollElements, scrollIndexAt, figures,
         data: {auth, controls, matching: Boolean(columns), progress, scrollRegions, feedback, prompt, activeQuestion,
             videos, excerpts,
             questionId: questionIds.length === 1 ? questionIds[0] : null,

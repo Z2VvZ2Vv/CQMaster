@@ -31,7 +31,7 @@ from .runtime import Runtime
 
 
 BUSY = {"opening", "login", "running", "paused", "stopping"}
-VERSION = "2.2.0"
+VERSION = "2.3.0"
 ASSETS = Path(__file__).with_name("desktop")
 ACTIVITY = logging.getLogger("cqmaster.activity")
 ACTIVITY.setLevel(logging.INFO)
@@ -151,7 +151,8 @@ class Desktop:
                 public.pop("login_secret")
                 phase = self._phases.get(mission.id, "")
                 sessions.append({**public, "state": status, "host": urlsplit(mission.url).netloc,
-                                 "retry": phase if status == "running" and phase.startswith("AI retry #") else "",
+                                 "retry": phase if status in {"running", "opening"} and phase.startswith(
+                                     ("AI retry #", "Recovery #", "Browser retry #")) else "",
                                  "progressPercent": (self._progress.get(mission.id) or {}).get("percent"),
                                  "currentStep": (self._steps.get(mission.id) or (None,))[0],
                                  "hasCredentials": bool(mission.login_secret)})

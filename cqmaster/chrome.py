@@ -431,11 +431,15 @@ class Tab:
     async def mouse(self, kind, x, y, **params):
         return await self.command("Input.dispatchMouseEvent", {"type": kind, "x": x, "y": y, **params})
 
-    async def click(self, x, y):
+    async def click(self, x, y, *, hold=0):
         # Each CDP mouse event carries absolute coordinates. Sending a separate
         # hover here can stall on a quiet headless renderer before the click.
         await self.mouse("mousePressed", x, y, button="left", buttons=1, clickCount=1)
-        await self.mouse("mouseReleased", x, y, button="left", buttons=0, clickCount=1)
+        try:
+            if hold:
+                await asyncio.sleep(hold)
+        finally:
+            await self.mouse("mouseReleased", x, y, button="left", buttons=0, clickCount=1)
 
     async def drag(self, x, y, end_x, end_y):
         await self.mouse("mouseMoved", x, y)

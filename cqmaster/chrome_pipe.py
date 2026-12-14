@@ -130,9 +130,12 @@ class ChromePipe:
                 try:
                     _winapi.TerminateProcess(process, 1)
                 except PermissionError:
-                    if self.running():
+                    # Windows may refuse termination while Chrome is already
+                    # exiting, before its process handle becomes signalled.
+                    if _winapi.WaitForSingleObject(process, 4000) == _winapi.WAIT_TIMEOUT:
                         raise
-                _winapi.WaitForSingleObject(process, 4000)
+                else:
+                    _winapi.WaitForSingleObject(process, 4000)
         finally:
             try:
                 self.reader.close()

@@ -26,6 +26,12 @@ FAST_RECOVERY_LIMIT = 2
 DEEP_RECOVERY_LIMIT = 3
 CHROME_RECOVERY_LIMIT = 4
 AI_RETRY_SECONDS = 30
+CONTEXT_RESET_ACTIONS = 150
+SUBMISSION_GRACE_SECONDS = 6
+RECOVERY_DELAYS = (5, 15, 30, 60)
+SKIP_QUESTION = re.compile(
+    r"^(?:skip(?: this)?(?: question)?|next(?: question)?|question suivante|suivante?|"
+    r"passer(?: (?:cette|la) question)?|ignorer(?: (?:cette|la) question)?)\s*[›»→]?$", re.I)
 QUIZ_CONFIRMATION = re.compile(r"\b(?:submit|submission|finish|soumettre|soumission|valider|envoyer|terminer)\b",
                                re.IGNORECASE)
 SIGN_IN_MESSAGES = {
@@ -55,6 +61,7 @@ class Session:
         self.target = None
         self.seen_targets = set()
         self.checkpoint = mission.url
+        self.draft_tab = None
         self.progress = None
         self.cookies = []
 
@@ -190,6 +197,57 @@ class Session:
         self.event("log", "Keeping the open quiz and its answers. Retrying in the same tab.")
         return False
 
+    async def retry_page(self, context, page, revision, pending):
+        """Only navigate an unchanged course tab with no work at risk."""
+        if (not page or pending or self.draft_tab == page.target or not self.can_read_course(page.url)
+                or revision != self.revision or (await self.active_page(context))[0] != page):
+            return False
+        current = Observation(page, self.mission)
+        try:
+            await current.read()
+            if (current.has_selected_answer() or current.submission_feedback()
+                    or any(opt["selected"] and opt["index"] for *_, control in current.targets.values()
+                           for opt in control.get("options", []))):
+                return False
+        except (PageChanged, DocumentChanged):
+            return False
+        except BrowserError:
+            # The renderer may still be unresponsive after reconnecting.
+            if self.draft_tab is not None:
+                return False
+        finally:
+            await current.close()
+        if revision != self.revision or (await self.active_page(context))[0] != page:
+            return False
+        return await page.reload_for_recovery(lambda: revision == self.revision)
+
+    def recovery_action(self, observation, action, unconfirmed):
+        if action["action"] in {"wait", "scroll"}:
+            return action
+        if (action["action"] == "click" and not observation.submits_answer(action)
+                and observation.get_target(action["target"])[-1]["kind"] in {"button", "a", "link"}):
+            return action
+        # A stale model may keep proposing Submit despite the pending journal.
+        # Only substitute a single explicit navigation control on this screen.
+        matches = [number for number, (*_, control) in observation.targets.items()
+                   if control["visible"] and not control.get("disabled")
+                   and control["kind"] in {"button", "a", "link"} and SKIP_QUESTION.fullmatch(control["label"])
+                   and not observation.submits_answer({"action": "click", "target": number})]
+        if len(matches) == 1:
+            self.event("log", "Trying the site's skip or next-question control.")
+            return {"action": "click", "target": matches[0]}
+        if unconfirmed:
+            raise InvalidAction("Submission unconfirmed. Inspect feedback or find a way to continue.")
+        return action
+
+    @staticmethod
+    def action_count(action):
+        if action["action"] == "batch":
+            return len(action["actions"])
+        if action["action"] == "match":
+            return 2 * len(action["pairs"])
+        return 2 if action["action"] == "pair" else 1
+
     async def confirm_submission(self, page, pending):
         if not pending or pending[:2] != (page.target, self.revision):
             return False
@@ -255,6 +313,28 @@ class Session:
             await observation.close()
 
     async def run(self, settings, manual):
+        # A disconnected browser needs a new context. Ordinary quiz failures
+        # stay in drive() so the profile, current tab and draft remain intact.
+        attempt = 0
+        try:
+            while True:
+                try:
+                    await self.run_browser(settings, manual)
+                    return
+                except BrowserError as exc:
+                    if manual:
+                        self.event("error", str(exc))
+                        self.event("state", "blocked")
+                        return
+                    delay = RECOVERY_DELAYS[min(attempt, len(RECOVERY_DELAYS) - 1)]
+                    attempt += 1
+                    self.event("warning", f"{exc} Reopening Chrome in {delay}s.")
+                    self.event("state", "opening")
+                    await self.timed_wait(delay, self.revision, f"Browser retry #{attempt}")
+        except asyncio.CancelledError:
+            self.event("state", "stopped")
+
+    async def run_browser(self, settings, manual):
         if self.mission.reasoning:
             settings = replace(settings, reasoning=self.mission.reasoning)
         final_state = "idle"
@@ -284,6 +364,8 @@ class Session:
                 elif status in {401, 403}:
                     await self.login(context, f"The site returned HTTP {status}. Check access in the Chrome panel.",
                                      automatic=True)
+                elif status in {408, 425, 429} or status and status >= 500:
+                    raise BrowserError(f"The quiz site returned HTTP {status}.")
                 elif status and status >= 400:
                     raise NeedUser(f"The quiz site returned HTTP {status}. Open Chrome to check the address.")
                 else:
@@ -317,10 +399,9 @@ class Session:
         except (NeedUser, ModelError, ValueError, BrowserSetupError) as exc:
             final_state = "blocked"
             self.event("error", str(exc))
-        except BrowserError as exc:
-            final_state = "blocked"
-            LOG.warning("Chrome session failed", exc_info=exc)
-            self.event("error", "Chrome or the page stopped responding. Open Chrome to check the quiz.")
+        except BrowserError:
+            final_state = "opening"
+            raise
         except Exception:
             final_state = "blocked"
             LOG.exception("Unexpected failure in a Chrome session")
@@ -367,9 +448,9 @@ class Session:
                             previous = metadata, image
             await asyncio.sleep(.25)
 
-    async def delay_submission(self, revision):
+    async def delay_submission(self, revision, seconds):
         clock = asyncio.get_running_loop().time
-        deadline = clock() + self.mission.answer_delay
+        deadline = clock() + seconds
         try:
             while revision == self.revision and (remaining := deadline - clock()) > 0:
                 self.event("countdown", ceil(remaining))
@@ -454,15 +535,15 @@ class Session:
         for index in range(choices + 1):
             if revision != self.revision:
                 raise PageChanged("Manual control interrupted the batch.")
-            if index == choices and batch.submit and self.mission.answer_delay:
+            if index == choices and batch.submit:
                 # The last model screenshot predates the choices. Show the user
                 # what is about to be sent during the configured countdown.
                 with suppress(BrowserError):
                     image = await page.screenshot()
                     if image and revision == self.revision:
                         self.event("preview", image)
-                await self.delay_submission(revision)
-            for delay in (0, .1, .2, .4):
+                await self.delay_submission(revision, self.mission.batch_delay)
+            for delay in (0, .15, .30, .50, .75):
                 if delay:
                     await asyncio.sleep(delay)
                 if revision != self.revision:
@@ -497,7 +578,7 @@ class Session:
         self.event("lessons", len(notes.entries))
         pending_key = None
         pending_since = None
-        last_error = ""
+        uncertain_key = None
         history = deque(maxlen=12)
         repeat = deque(maxlen=24)
         attempts = deque(maxlen=6)
@@ -505,6 +586,16 @@ class Session:
         rejected_drags = deque(maxlen=12)
         reviewed = deque(maxlen=24)
         deliberated = deque(maxlen=24)
+        actions_since_reset = 0
+
+        def reset_context():
+            nonlocal actions_since_reset
+            for entries in (history, repeat, attempts, failed_gestures, rejected_drags, reviewed, deliberated):
+                entries.clear()
+            memory.reset_context()
+            actions_since_reset = 0
+
+        recovery_cycles = 0
         failures = 0
         read_failures = action_failures = 0
         failed_read_page = None
@@ -521,12 +612,16 @@ class Session:
         while goal_mode or step <= step_limit or pending_key:
             await self.gate.wait()
             revision = self.revision
+            if actions_since_reset >= CONTEXT_RESET_ACTIONS:
+                self.event("log", f"Refreshing AI context after {actions_since_reset} actions.")
+                reset_context()
             page = observation = None
             intervention = None
             action = review = None
             screen = fingerprint = None
             matching = False
-            recovering = asked_model = False
+            recovering = retry_cycle = False
+            unconfirmed = False
             reading = True
             technical_attempt = 0
             sign_in = False
@@ -540,7 +635,7 @@ class Session:
                 if revision != self.revision:
                     continue
                 if page is None:
-                    raise NeedUser("The quiz tab was closed.")
+                    raise BrowserError("The quiz tab was closed.")
                 if not self.can_read_course(page.url):
                     await self.login(context, "Chrome left the quiz site. Complete any sign-in, then return to the quiz.",
                                      automatic=True)
@@ -582,15 +677,19 @@ class Session:
                     signals = sorted(feedback_now - set(record.get("baseline", [])))
                     same_number = record.get("question") and record["question"] == observation.active_question()
                     if signals or key != pending_key and (key or feedback_now) and not same_number:
-                        memory.record(pending_key, {"status": "observed", "feedback": signals,
-                                                    "nextQuestion": key != pending_key})
-                        elapsed = (clock() - pending_since) * 1000
-                        self.event("log", f"Submission effect observed after {elapsed:.0f} ms.")
-                        pending_key = None
-                    elif clock() - pending_since < 6:
+                        if signals or uncertain_key != pending_key:
+                            memory.record(pending_key, {"status": "observed", "feedback": signals,
+                                                        "nextQuestion": key != pending_key})
+                            elapsed = (clock() - pending_since) * 1000
+                            self.event("log", f"Submission effect observed after {elapsed:.0f} ms.")
+                        else:
+                            self.event("log", "Moved on without confirmation. The previous answer remains unverified.")
+                        pending_key = uncertain_key = None
+                        self.draft_tab = None
+                    elif clock() - pending_since < SUBMISSION_GRACE_SECONDS:
                         await asyncio.sleep(.25)
                         continue
-                    elif same_number:
+                    else:
                         key = pending_key
                 records = memory.records.get(key, [])
                 if records and records[-1].get("status") == "pending":
@@ -598,11 +697,16 @@ class Session:
                     if signals:
                         memory.record(key, {"status": "observed", "feedback": signals})
                         pending_key = None
+                        self.draft_tab = None
                     else:
-                        await self.login(context, "Submission was attempted, but its outcome is unknown. "
-                                         "Check the open quiz and continue after the site responds.")
-                        continue
-                if not goal_mode and step > step_limit:
+                        unconfirmed = True
+                        uncertain_key = key
+                        submission_pending = None
+                        if not pending_key:
+                            pending_key = key
+                            pending_since = clock() - SUBMISSION_GRACE_SECONDS
+                        self.event("warning", "Submission unconfirmed. Checking feedback and ways to move on.")
+                if not goal_mode and step > step_limit and not unconfirmed:
                     break
                 self.event("preview", image)
                 goal = self.mission.goal or config.GOALS[self.mission.mode]
@@ -620,16 +724,19 @@ class Session:
                         feedback_pending = None
                     else:
                         feedback_pending = (revision, deadline, baseline & feedback)
-                recovering = failures >= FAST_RECOVERY_LIMIT or (not goal_mode and step == step_limit and failures > 0)
+                recovering = (unconfirmed or recovery_cycles > 0 or failures >= FAST_RECOVERY_LIMIT
+                              or (not goal_mode and step == step_limit and failures > 0))
                 effort = reasoning
-                if effort == "auto":
+                if recovering:
+                    effort = "xhigh"
+                elif effort == "auto":
                     effort = "low" if observation.has_question() else "none"
                     if review:
                         effort = review[0]
-                    elif recovering:
-                        effort = "low"
                 subject = observation.active_question()
-                if review:
+                if unconfirmed:
+                    phase = "Checking the submission and looking for the next question"
+                elif review:
                     phase = "Reviewing the proposed answer"
                 elif recovering:
                     phase = "Checking other available actions"
@@ -646,6 +753,7 @@ class Session:
                     self.event("log", f"Repeated actions made no progress · requesting {effort} reasoning.")
                 drag_rejected = screen in rejected_drags
                 context_data = {"mode": self.mission.mode, "goal": goal, "recentHistory": list(history), "areas": frames}
+                context_data["batchSubmitDelaySeconds"] = self.mission.batch_delay
                 if goal_mode and not pending_key:
                     readings = [data for _, _, data in observation.readings.values()]
                     query = []
@@ -661,17 +769,21 @@ class Session:
                             self.event("log", f"Consulting {len(matches)} relevant lesson excerpts.")
                     elif notes.remember(row for data in readings for row in data["excerpts"]):
                         self.event("lessons", len(notes.entries))
-                if records:
-                    context_data["questionMemory"] = records[-12:]
+                if recent := memory.recent(key):
+                    context_data["questionMemory"] = recent
+                if unconfirmed:
+                    context_data["unconfirmedSubmission"] = {
+                        "selected": records[-1].get("selected", []),
+                        "instruction": "Do not resubmit. Verify feedback or move to the next question if possible.",
+                    }
                 if review:
                     context_data["answerReview"] = review[1]
                 if goal_mode and self.progress:
                     context_data["progressEstimate"] = self.progress
-                if failures or drag_rejected:
+                if recovering or failures or drag_rejected:
                     context_data["recovery"] = {"attempts": list(attempts), "try": self.recovery_hint(
                         failures, matching, drag_rejected,
                     )}
-                asked_model = True
                 review_request = None
                 started = clock()
                 decision = model.decide(context_data, image, retry_note, step=step, effort=effort,
@@ -687,6 +799,8 @@ class Session:
                     continue
                 if (await self.active_page(context))[0] != page or await observation.changed():
                     raise PageChanged("The question changed during analysis. Reading it again.")
+                if unconfirmed or (action["action"] == "blocked" and recovering and observation.has_question()):
+                    action = self.recovery_action(observation, action, unconfirmed)
                 if action["action"] in {"click", "choose"}:
                     control = observation.get_target(action.get("target"))[-1]
                     if control.get("disabled"):
@@ -709,7 +823,7 @@ class Session:
                         self.set_progress(100, " ".join(evidence.split())[:200])
                     self.event("note", "Goal verified · " + " ".join(evidence.split())[:200])
                     return
-                answer = observation.is_answer_action(action)
+                answer = not unconfirmed and observation.is_answer_action(action)
                 batch = AnswerBatch(observation, action["actions"]) if kind == "batch" else None
                 submit = batch.submit if batch else observation.submits_answer(action)
                 question = (revision, screen)
@@ -759,6 +873,7 @@ class Session:
                     failures = action_failures = 0
                     retry_note = ""
                     attempts.clear()
+                    actions_since_reset += 1
                     step += 1
                     continue
                 fingerprint = self.signature(frames, action)
@@ -767,16 +882,18 @@ class Session:
                 started = clock()
                 choices = observation.action_choices(action)
                 dispatch_action = action
+                scroll_result = None
                 if batch:
                     self.event("log", f"Step {step} · applying {len(batch.actions)} actions from one AI response.")
                     feedback_pending = (revision, clock() + 8, feedback)
+                    self.draft_tab = page.target
                     original = observation
                     observation, dispatch_action = await self.apply_choices(context, page, batch, revision)
                     await original.close()
                     feedback_now = observation.submission_feedback()
                 delayed = self.mission.answer_delay and submit and not batch
                 if delayed:
-                    await self.delay_submission(revision)
+                    await self.delay_submission(revision, self.mission.answer_delay)
                 async with self.input_lock:
                     if revision != self.revision:
                         continue
@@ -797,6 +914,8 @@ class Session:
                                             "match": "Matching the choices"}.get(kind, "Applying the action"))
                     if answer:
                         feedback_pending = (revision, clock() + 8, feedback)
+                        if not submit:
+                            self.draft_tab = page.target
                     LOG.info("[%s] question=%s action=%s choices=%s selected=%s", self.mission.id, key, kind,
                              choices, observation.selected_choices())
 
@@ -825,7 +944,7 @@ class Session:
                                 dispatch.cancel()
                                 await asyncio.gather(dispatch, return_exceptions=True)
                     elif not batch:
-                        await observation.act(action, lambda: revision == self.revision)
+                        scroll_result = await observation.act(action, lambda: revision == self.revision)
                     LOG.info("[%s] browser action %s %.0f ms question=%s target=%s", self.mission.id, kind,
                              (clock() - started) * 1000, key, (dispatch_action or {}).get("target"))
                     if answer and not submit and kind != "drag":
@@ -852,8 +971,11 @@ class Session:
                     if not await observation.changed():
                         raise NoVisibleEffect("No visible progress. Choose a different action or scroll region.")
                 elif kind == "scroll":
-                    if not await observation.changed(effect=True) and not picture_changed(image, await page.screenshot()):
-                        raise NoVisibleEffect("This panel did not scroll. Choose another region or direction.")
+                    if scroll_result:
+                        self.event("log", scroll_result)
+                        result["observedResult"] = scroll_result
+                    else:
+                        await observation.verify_effect(image, "This panel did not scroll. Choose another region or direction.")
                 elif kind == "click" and observation.matching_target(action):
                     await observation.tab.mouse("mouseMoved", 0, 0)
                     await observation.verify_effect(image, "The matching choice showed no visible response.")
@@ -863,6 +985,8 @@ class Session:
                     history.append(result)
                 if note:
                     self.event("note", note)
+                actions_since_reset += self.action_count(action)
+                recovery_cycles = 0
                 failures = 0
                 action_failures = 0
                 retry_note = ""
@@ -876,6 +1000,8 @@ class Session:
                 action_failures = 0
                 attempts.clear()
                 retry_note = ""
+                await asyncio.sleep(.35)
+                continue
             except ModelError as exc:
                 if revision != self.revision:
                     continue
@@ -896,7 +1022,8 @@ class Session:
             except BrowserError as exc:
                 if revision != self.revision:
                     continue
-                last_error = str(exc)
+                if not context.running():
+                    raise
                 if reading:
                     if page != failed_read_page:
                         read_failures = 0
@@ -923,9 +1050,12 @@ class Session:
                     attempted["result"] = retry_note
                     attempts.append(attempted)
                 self.event("warning", retry_note)
-                exhausted = failures >= FAST_RECOVERY_LIMIT + DEEP_RECOVERY_LIMIT
-                if recovering and (exhausted or (not goal_mode and step >= step_limit)):
-                    intervention = "The quiz still needs help after several approaches. You can take over the open Chrome tab."
+                retry_cycle = failures >= FAST_RECOVERY_LIMIT + DEEP_RECOVERY_LIMIT
+                if not retry_cycle:
+                    await asyncio.sleep(.35)
+                    if goal_mode:
+                        step += 1
+                    continue
             finally:
                 if observation is not None:
                     await observation.close()
@@ -944,13 +1074,37 @@ class Session:
                     except BrowserError as exc:
                         self.event("warning", str(exc))
                     if intervention is None:
-                        step += int(asked_model)
                         await asyncio.sleep(0.5 * technical_attempt)
                         continue
                 else:
-                    intervention = ("Chrome still cannot read the open quiz after automatic recovery." if reading else
-                                    "Chrome can read the quiz, but the current action still fails after retrying.")
-                    intervention += " " + last_error
+                    retry_cycle = True
+            if retry_cycle and revision == self.revision:
+                recovery_cycles += 1
+                delay = RECOVERY_DELAYS[min(recovery_cycles - 1, len(RECOVERY_DELAYS) - 1)]
+                reset_context()
+                review_request = None
+                retry_note = ""
+                failures = read_failures = action_failures = 0
+                self.event("warning", f"Recovery #{recovery_cycles} · fresh context and xhigh reasoning in {delay}s.")
+                try:
+                    await self.timed_wait(delay, revision, f"Recovery #{recovery_cycles}")
+                    async with self.input_lock:
+                        if revision != self.revision:
+                            continue
+                        if page is None and not (await context.tabs()):
+                            raise BrowserError("The quiz tab is no longer available.")
+                        reloaded = await self.retry_page(context, page, revision, pending_key)
+                        self.event("log", "Reloaded the quiz tab." if reloaded else
+                                   "Retrying in place to preserve the open quiz.")
+                except BrowserIntervention as exc:
+                    intervention = str(exc)
+                    sign_in = True
+                except (InvalidAction, BrowserError) as exc:
+                    if not context.running() or page is None:
+                        raise BrowserError("The browser session must be reopened.") from exc
+                    self.event("warning", str(exc))
+                if not intervention:
+                    continue
             if intervention:
                 if revision == self.revision:
                     await self.login(context, intervention, automatic=sign_in)
@@ -961,6 +1115,8 @@ class Session:
                     attempts.clear()
                     failed_gestures.clear()
                     rejected_drags.clear()
+                continue
+            if revision != self.revision:
                 continue
             step += 1
             await asyncio.sleep(0.35)
@@ -986,7 +1142,8 @@ class Session:
         if drag_rejected:
             return "Drag had no effect here. Try a click on the visible control or inspect another part of the current question."
         if failures >= FAST_RECOVERY_LIMIT:
-            return "Change strategy. Inspect the diagram or another part of the quiz panel, then try a different supported interaction."
+            return ("Change strategy. Inspect the quiz panel and try a different interaction. "
+                    "If this question cannot be answered, use a visible Skip or Next question control.")
         return "Re-read the latest screen and try an action that addresses the previous failure."
 
     @staticmethod

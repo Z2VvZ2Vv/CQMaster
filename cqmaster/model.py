@@ -33,13 +33,17 @@ Available actions
   Click only radio or checkbox IDs that need changing, or use choose with a list
   ID and option index. Use each ID once. You may finish with one click on the
   question's "submit" control, even if disabled until the choices are made.
+  The app automatically waits batchSubmitDelaySeconds after the final selection,
+  verifies all selections and waits for Submit to become enabled. Do not add a wait.
   Never batch navigation or a guess about a new screen. If the question is
   incomplete, inspect it first. Set needs_review on the whole batch if unsure.
 - {"action":"click","target":3} clicks a button, checkbox, radio button, link or other visible control.
 - {"action":"choose","target":3,"option":1} selects an option from a control that contains an "options" array.
 - {"action":"scroll","direction":"down"} scrolls down. Use "up" to scroll back.
-  Supply a "region" ID from an area's "scrollRegions" to scroll that panel.
-  If the panel has no region ID, omit it or provide screenshot coordinates x and y.
+  For a quiz inside a panel, prefer a scrollRegions ID marked currentQuestion
+  or containing answers. Use its "region" ID if remaining (down) or position (up)
+  is positive. Omit region to locate the quiz automatically. Only use screenshot
+  coordinates x and y to direct the wheel to a specific point without a region.
 - {"action":"point","x":400,"y":500} clicks a point without a control ID.
   Use coordinates from 0 to 999 from the upper-left corner of the screenshot.
   Submit using the enabled control ID labelled Submit, Soumettre or Validate.
@@ -82,6 +86,11 @@ when the page indicates that a drag is supported. A gesture with no visible effe
 means you should try a different method. Recovery contains recent failed actions.
 Re-read the visible controls and try a concrete alternative before asking for help.
 Verify the site's feedback after every submission and adapt to the result.
+If unconfirmedSubmission is present, inspect the live feedback. Never submit again
+or edit the submitted answers. Prefer a visible Skip, Next question or Continue
+control by ID, or scroll to find it. Wait briefly if the site is still processing.
+If repeated attempts cannot solve one question, skip it using the site's own
+navigation when available. A skipped question is not a correct answer.
 Describe an answer as correct or a submission as complete only when the page confirms it.
 In Auto mode, stop at the result of the requested quiz. In Goal mode, review the
 course and follow the user's navigation instructions until the goal is met.
@@ -90,8 +99,8 @@ Only then use "progress":{"percent":30,"basis":"brief visible evidence"}.
 Do not calculate overall progress from individual answers. Keep notes to one short sentence.
 For "done", quote the page in its original language and choose evidence that confirms
 the whole goal. A failed result cannot confirm a goal that requires passing.
-Use "blocked" for a login, verification, or a specific obstacle that you cannot
-resolve after trying the available controls. Report the concrete obstacle in the note.
+Use "blocked" only if the available controls cannot resolve an obstacle.
+Describe the obstacle in the note so the app can retry from a fresh reading.
 Only interact with the quiz and its course navigation. Never sign in, modify account
 settings, or export data."""
 
@@ -145,10 +154,10 @@ def batch_format(controls):
     return {"type": "array", "minItems": 2, "maxItems": MAX_BATCH, "items": {"anyOf": variants}}
 
 
-def describe_batch(actions, controls):
+def describe_batch(actions, controls, delay):
     targets = {control["id"]: control for control in controls}
     lines = []
-    for index, item in enumerate(actions, 1):
+    for item in actions:
         target = targets.get(item["target"], {})
         label = target.get("label") or f'#{item["target"]}'
         if item["action"] == "choose":
@@ -157,7 +166,9 @@ def describe_batch(actions, controls):
             label = f"{label} → {option}"
         elif target.get("kind") == "checkbox" and target.get("state") in (True, "true"):
             label = f"Uncheck {label}"
-        lines.append(f"{index}. {label}")
+        if target.get("submit"):
+            lines.append(f"{len(lines) + 1}. Wait {delay} s")
+        lines.append(f"{len(lines) + 1}. {label}")
     return "\n".join(lines)
 
 
@@ -395,7 +406,8 @@ class LocalModel:
             selection = action.get("answer") if action else None
             self.turn({"step": step, "effort": effort, "status": status,
                        "reasoning": reasoning[-8000:], "response": answer[-4000:],
-                       "plan": describe_batch(action["actions"], controls) if action and action["action"] == "batch" else "",
+                       "plan": (describe_batch(action["actions"], controls, observation.get("batchSubmitDelaySeconds", 1))
+                                if action and action["action"] == "batch" else ""),
                        "summary": note[:800] if isinstance(note, str) else "",
                        "answer": selection[:2000] if isinstance(selection, str) else ""})
 

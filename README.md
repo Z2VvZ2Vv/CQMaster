@@ -18,7 +18,7 @@ Open **Settings**, enter the local API address, and select **Discover models**. 
 
 The default address is `http://pop-os-comfyui.tail917fd3.ts.net:8080`. Windows must be able to reach it over your Tailscale network. CQMaster sends a browser screenshot with each decision, so the selected model must accept images.
 
-With automatic reasoning, CQMaster uses fast navigation and light reasoning for quiz answers and action retries. Both modes can select and submit an answer in a single AI response. Uncertain or rejected answers trigger a deeper review. Auto mode also reviews separate submission decisions when needed. Advanced Logs show API fallbacks.
+With automatic reasoning, CQMaster uses fast navigation and light reasoning for quiz answers. Both modes can select and submit an answer in a single AI response. Uncertain or rejected answers trigger a deeper review. Auto mode also reviews separate submission decisions when needed. For repeated failures or an unconfirmed submission the app requests xhigh reasoning even if the session normally uses Low. Advanced Logs show API fallbacks.
 
 ## Workspace
 
@@ -36,9 +36,15 @@ In **Edit session**, open **Sign-in credentials** to save a username and passwor
 
 On a single question, the model can group up to 12 actions into one step. It can select a radio button, toggle several checkboxes or choose list options and finish with one submission. Chrome applies the actions in order. CQMaster checks the selections between actions and discards the remaining actions if the question changes or a selection fails. Other sessions can use the AI while Chrome applies the choices. The next decision reads the site's feedback. Expand **Reasoning & responses** to see the proposed actions.
 
-Set **Wait before validating an answer** in the session settings to delay automated submissions. The countdown starts after the choices are made. **Control Chrome** cancels the remaining actions and leaves the current selections in place.
+CQMaster checks that controls have stopped moving before clicking them. It holds the mouse button for 80 ms and gives the site 350 ms to apply a selection before checking it. When a group ends with Submit, the app then waits at least one second and checks the answers and button again. A longer **Wait before validating an answer** setting replaces that second. **Control Chrome** cancels the remaining actions and leaves the current selections in place.
 
-CQMaster first retries the open quiz in place when the browser reports a problem. It can reload the tab once per run if the same page stays unreadable after checking its browser connection. When it sees selected answers that have not been submitted, it keeps the quiz tab open to preserve them. **Continue** uses the same recovery steps.
+When several questions share a scrolling panel, CQMaster looks for the nearest panel containing the answers. It scrolls by three quarters of its visible height, up to 560 pixels. If the panel returns to its original position, CQMaster tries the mouse wheel there. The session log shows the panel number and measured movement.
+
+Every 150 actions, CQMaster clears recent history and earlier question records from the model's working context. A group counts as one step, but each selection and submission counts separately for this refresh. The local submission journal, course notes, goal and progress are preserved.
+
+If the model gets stuck, CQMaster retries with deeper reasoning. After several failures it refreshes the context and retries after 5, 15, 30 and then 60 seconds between recovery cycles, with no retry limit. It can reopen a disconnected browser or reload the current quiz URL without repeating a form POST. When a draft or an unconfirmed submission is detected, it keeps the tab open. Failed attempts do not consume Auto steps. The normal Auto step limit and sign-in checks still apply.
+
+If the site has not confirmed submission after six seconds, CQMaster checks for feedback and a way to continue. It can skip an inaccessible question when the site offers that option. An unconfirmed answer stays in the journal to prevent duplicate submissions, including after a restart. If no way forward is visible, the app retries automatically. Use **Stop** to end a session.
 
 To delete a session, stop it first if it is running, then select **Edit**, **Delete session**, and confirm. CQMaster removes the session and its saved browser profiles from the PC.
 

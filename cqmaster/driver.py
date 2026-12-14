@@ -20,6 +20,8 @@ from .memory import digest
 
 
 SNAPSHOT = Path(__file__).with_name("observe.js").read_text(encoding="utf-8")
+CLICK_HOLD = 0.08
+CHOICE_SETTLE = 0.35
 
 
 class NeedUser(Exception):
@@ -381,10 +383,12 @@ class Observation:
             await self.tab.back()
         elif kind == "point":
             point = await self.position(action)
+            if can_continue and not can_continue():
+                raise PageChanged("Control changed before the click.")
             if before_click:
                 before_click()
             self.show_pointer(point, "click")
-            await self.tab.click(*point)
+            await self.tab.click(*point, hold=CLICK_HOLD)
         elif kind == "drag":
             await self.drag(action.get("source"), action.get("destination"))
         elif kind == "pair":
@@ -392,19 +396,19 @@ class Observation:
         elif kind == "match":
             await self.pairs(action.get("pairs"), can_continue, batch=True)
         elif kind == "scroll":
-            await self.scroll_action(action)
+            return await self.scroll_action(action, can_continue)
         else:
             target = self.get_target(action.get("target"))
             if kind == "choose":
                 await self.choose(target, action.get("option"))
                 return
-            point = await self.control_point(target, scroll=True)
+            point = await self.stable_point(target)
             if can_continue and not can_continue():
                 raise PageChanged("Control changed before the click.")
             if before_click:
                 before_click()
             self.show_pointer(point, "click")
-            await self.tab.click(*point)
+            await self.tab.click(*point, hold=CLICK_HOLD)
             await self.verify_selection(target)
 
     @staticmethod
@@ -454,7 +458,7 @@ class Observation:
                 if can_continue and not can_continue():
                     return
                 self.show_pointer(point, "click")
-                await self.tab.click(*point)
+                await self.tab.click(*point, hold=CLICK_HOLD)
                 await self.tab.mouse("mouseMoved", 0, 0)
                 await current.verify_effect(image, "The two clicks produced no visible pairing. Inspect the selected category and try another method.",
                                             pair=(start, end), point=point)
@@ -485,15 +489,16 @@ class Observation:
                    not target[-1]["href"] and not target[-1].get("submit")]
         if len(options) != 1:
             raise InvalidAction("The matching choice cannot be identified uniquely. Read the current question.")
-        return await self.control_point(options[0], scroll=True)
+        return await self.stable_point(options[0])
 
     async def click_choice(self, choice, can_continue):
         point = await self.choice_point(choice)
         if can_continue and not can_continue():
             return False
         self.show_pointer(point, "click")
-        await self.tab.click(*point)
+        await self.tab.click(*point, hold=CLICK_HOLD)
         await self.tab.mouse("mouseMoved", 0, 0)
+        await asyncio.sleep(CHOICE_SETTLE)
         return True
 
     def region_score(self, number, action):
@@ -501,42 +506,85 @@ class Observation:
         region = self.readings[frame][2]["scrollRegions"][index]
         available = region["position"] if action.get("direction") == "up" else region["remaining"]
         matching = self.readings[frame][2]["matching"]
-        return available > 0, matching, region["choices"], available
+        current = bool(region.get("currentQuestion"))
+        return (available > 0, bool(region["answers"]), current, matching, not region["page"],
+                region["answers"], region["choices"], available)
 
-    async def scroll_action(self, action):
+    async def scroll_action(self, action, can_continue=None):
         if action.get("direction") not in ("up", "down"):
             has_up = any(region["position"] > 0 for _, _, data in self.readings.values()
                          for region in data["scrollRegions"] if data["matching"])
             action = {**action, "direction": "up" if has_up else "down"}
         region = action.get("region")
         target = action.get("target")
-        if type(target) is int and target in self.targets and region is None:
-            await self.scroll(*await self.control_point(self.targets[target]), self.scroll_distance(action))
+        if region is None and (type(target) is int or "x" in action and "y" in action):
+            point = (await self.control_point(self.get_target(target)) if type(target) is int
+                     else await self.position(action))
+            frame, x, y = await self.frame_at(*point)
+            root = self.readings[frame][1]
+            index = await frame.call(root, "function (x,y) { return this.scrollIndexAt(x,y); }", x, y)
+            for number, binding in self.regions.items():
+                if binding == (frame, root, index):
+                    return await self.scroll_region(number, action, can_continue)
+            await self.scroll(*point, self.scroll_distance(action), can_continue)
             return
-        if type(region) is not int or region not in self.regions or not self.region_score(region, action)[0]:
-            region = max(self.regions, key=lambda identifier: self.region_score(identifier, action), default=None)
-        if region is not None and self.region_score(region, action)[0]:
-            await self.scroll_region({**action, "region": region})
-            return
-        point = await self.position(action) if "x" in action and "y" in action else (
-            VIEWPORT["width"] * 0.72, VIEWPORT["height"] / 2
-        )
-        await self.scroll(*point, self.scroll_distance(action))
+        if type(region) is int and region in self.regions and self.region_score(region, action)[0]:
+            return await self.scroll_region(region, action, can_continue)
+        if self.regions:
+            best = max(self.regions, key=lambda n: self.region_score(n, action))
+            if not self.region_score(best, action)[0]:
+                raise NoVisibleEffect("No panel can scroll farther in that direction.")
+            return await self.scroll_region(best, action, can_continue)
+        await self.scroll(VIEWPORT["width"] * 0.72, VIEWPORT["height"] / 2,
+                          self.scroll_distance(action), can_continue)
 
-    async def scroll_region(self, action):
-        number = action.get("region")
-        if type(number) is not int or number not in self.regions:
-            raise InvalidAction("Use a scroll region ID from the current observation.")
+    async def scroll_region(self, number, action, can_continue):
         frame, root, index = self.regions[number]
-        previous = await frame.call(root, """function (index, distance) {
+        region = self.readings[frame][2]["scrollRegions"][index]
+        distance = self.scroll_distance(action, region["height"])
+        if can_continue and not can_continue():
+            raise PageChanged("Control changed before scrolling.")
+        before = await frame.call(root, """function (index, distance) {
             const el = this.scrollElements[index];
-            if (!el.isConnected) return false;
+            if (!el.isConnected) return null;
             const before = el.scrollTop;
             el.scrollBy({top: distance, behavior: 'instant'});
-            return el.scrollTop !== before;
-        }""", index, self.scroll_distance(action))
-        if not previous:
-            raise NoVisibleEffect("This panel did not scroll. Choose another region or direction.")
+            return before;
+        }""", index, distance)
+        if before is None:
+            raise PageChanged("The quiz panel was replaced before scrolling.")
+        # A site can reset scrollTop on the next render. Check the same panel
+        # after it settles, and try a real wheel event there if needed.
+        for wheel in (False, True):
+            if wheel:
+                if await self.changed():
+                    raise PageChanged("The question changed while scrolling.")
+                point = await frame.call(root, """function (index) {
+                    const el = this.scrollElements[index];
+                    if (!el.isConnected) return null;
+                    const box = el.getBoundingClientRect();
+                    const left = Math.max(0, box.left), top = Math.max(0, box.top);
+                    const right = Math.min(innerWidth, box.right), bottom = Math.min(innerHeight, box.bottom);
+                    for (const fraction of [.5, .25, .75]) {
+                        const x = left + (right-left)*fraction, y = (top+bottom)/2;
+                        if (this.scrollIndexAt(x, y) === index) return [x, y];
+                    }
+                    return null;
+                }""", index)
+                if not point:
+                    break
+                await self.scroll(*await self.frame_point(frame, *point), distance, can_continue)
+            await asyncio.sleep(.2 if wheel else .14)
+            after = await frame.call(root, """function (index) {
+                const el = this.scrollElements[index];
+                return el.isConnected ? el.scrollTop : null;
+            }""", index)
+            if after is None:
+                raise PageChanged("The quiz panel was replaced during scrolling.")
+            if (after - before) * distance > 0:
+                method = "wheel" if wheel else "panel"
+                return f"Scroll region {number} · {before:.0f} → {after:.0f} px ({method})"
+        raise NoVisibleEffect(f"Scroll region {number} did not move. Try another panel or direction.")
 
     def get_target(self, number):
         if type(number) is not int or number not in self.targets:
@@ -564,6 +612,7 @@ class Observation:
         }""", index, option, options[option])
         if not changed:
             raise InvalidAction("The list options changed. Read the quiz again.")
+        await asyncio.sleep(CHOICE_SETTLE)
         fresh = Observation(self.tab, self.mission)
         try:
             await fresh.read()
@@ -583,7 +632,9 @@ class Observation:
             return
         if kind in {"radio", "menuitemradio"} and state in (True, "true"):
             return
-        for delay in (0, 0.15, 0.30):
+        # A browser can toggle the native input immediately, before the site
+        # finishes its change handler or renders the final state.
+        for delay in (CHOICE_SETTLE, 0.20, 0.35, 0.50):
             await asyncio.sleep(delay)
             with suppress(BrowserError):
                 updated = await frame.call(root, """function (index) {
@@ -612,14 +663,17 @@ class Observation:
             raise InvalidAction("The choice did not change after clicking. The site may have rejected the click.")
 
     @staticmethod
-    def scroll_distance(action):
+    def scroll_distance(action, height=800):
         direction = action.get("direction")
         if direction not in ("up", "down"):
             raise InvalidAction("The scroll direction must be 'up' or 'down'.")
-        return 560 if direction == "down" else -560
+        amount = min(560, round(height * .75))
+        return amount if direction == "down" else -amount
 
-    async def scroll(self, x, y, distance):
+    async def scroll(self, x, y, distance, can_continue):
         await self.hit_frame(x, y)
+        if can_continue and not can_continue():
+            raise PageChanged("Control changed before scrolling.")
         self.show_pointer((x, y), "scroll")
         await self.tab.mouse("mouseWheel", x, y, deltaX=0, deltaY=distance)
 
@@ -632,6 +686,16 @@ class Observation:
             await self.hit_frame(*point)
             return point
         return await self.control_point(self.get_target(target))
+
+    async def stable_point(self, target):
+        point = await self.control_point(target, scroll=True)
+        for _ in range(3):
+            await asyncio.sleep(.09)
+            current = await self.control_point(target)
+            if max(abs(a - b) for a, b in zip(point, current)) <= 2:
+                return current
+            point = current
+        raise PageChanged("The control is still moving. Reading the quiz again.")
 
     async def control_point(self, target, *, scroll=False):
         frame, root, index, _ = target
@@ -664,7 +728,9 @@ class Observation:
         }""", index, scroll)
         if point is None:
             raise InvalidAction("The control is hidden or covered. Use the current screenshot.")
-        x, y = point
+        return await self.frame_point(frame, *point)
+
+    async def frame_point(self, frame, x, y):
         current = frame
         while current.parent:
             parent = self.frames[current.parent]
@@ -684,6 +750,10 @@ class Observation:
         return x, y
 
     async def hit_frame(self, x, y):
+        frame, _, _ = await self.frame_at(x, y)
+        return frame
+
+    async def frame_at(self, x, y):
         frame = next(iter(self.frames.values()))
         while frame and frame in self.readings:
             world, _, _ = self.readings[frame]
@@ -708,7 +778,7 @@ class Observation:
             if target["blocked"] or (target["href"] and not self.mission.allows(target["href"])):
                 break
             if not target["frame"]:
-                return frame
+                return frame, x, y
             frame = self.frames.get(await frame.child_context(hit))
             x, y = x - target["x"], y - target["y"]
         raise InvalidAction("This point is outside the permitted quiz area.")

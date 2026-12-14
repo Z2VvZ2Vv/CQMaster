@@ -77,6 +77,10 @@ class Mission:
     reasoning: str = ""
 
     @property
+    def batch_delay(self):
+        return max(1, self.answer_delay)
+
+    @property
     def scope(self):
         return {origin(web_url(url)) for url in [self.url, *self.extra_sites.split()]}
 

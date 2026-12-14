@@ -7,13 +7,14 @@ from tempfile import TemporaryDirectory
 import threading
 import time
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
 from cqmaster import config
 from cqmaster.ai_queue import AIQueue
 from cqmaster.chrome import BrowserError, Chrome, Tab
-from cqmaster.driver import AnswerBatch, Observation, PageChanged
+from cqmaster.chrome_pipe import ChromePipe
+from cqmaster.driver import AnswerBatch, NoVisibleEffect, Observation, PageChanged
 from cqmaster.model import LocalModel, ModelError, action_format, decode_action
 from cqmaster.memory import CourseNotes, QuestionMemory
 from cqmaster.model import InvalidAction
@@ -44,6 +45,47 @@ class Fixture(BaseHTTPRequestHandler):
             }[asset.suffix])
         elif path == "/retry-stream":
             self.reply("<main>Retry fixture complete</main>")
+        elif path == "/nested-quiz":
+            self.reply("""<!doctype html><style>
+                #quiz { height:240px; width:440px; overflow-y:auto; overscroll-behavior:contain }
+                section {height:180px} h2 {margin:0} nav {height:90px; overflow:auto}
+                </style><nav><button>Menu</button><div style="height:1500px"></div></nav>
+                <div id="quiz" aria-label="QCM">
+                <section><h2>Question 1</h2><label><input type="radio">Un</label></section>
+                <section><h2>Question 2</h2><label><input type="radio">Deux</label></section>
+                <section><h2>Question 3</h2><label><input type="radio">Trois</label></section>
+                <section><h2>Question 4</h2><label><input type="radio">Quatre</label></section>
+                </div><div style="height:1800px"></div>
+                <script>
+                const list = document.getElementById('quiz');
+                let wheel = false;
+                list.addEventListener('wheel', event => { wheel = event.isTrusted; });
+                list.onscroll = () => {
+                    if (location.search === '?locked' || (location.search === '?wheel' && !wheel))
+                        list.scrollTop = 0;
+                };
+                </script>""")
+        elif path == "/slow-quiz":
+            self.reply("""<h1>Question radio</h1>
+                <label><input id="answer" type="radio">Quatre</label>
+                <button disabled>Soumettre <span>This button is disabled at the moment</span></button>
+                <script>
+                let pressed, ready = false;
+                answer.onmousedown = () => pressed = performance.now();
+                answer.onchange = () => {
+                    if (performance.now() - pressed >= 50) {
+                        setTimeout(() => {
+                            document.querySelector('button').disabled = false;
+                            document.querySelector('span').remove();
+                        }, 250);
+                        setTimeout(() => ready = true, 980);
+                    }
+                };
+                document.querySelector('button').onclick = () => {
+                    document.body.innerHTML = ready && answer.checked
+                        ? '<h1>QCM terminé · 100 %</h1>' : '<h1>Validation prématurée</h1>';
+                };
+                </script>""")
         elif path == "/batch":
             self.reply("""<main><h1>Question groupée</h1>
                 <label><input id="a" type="checkbox">Deux</label>
@@ -236,8 +278,16 @@ class Fixture(BaseHTTPRequestHandler):
                 };
                 </script>""")
         elif path == "/no-submit-effect":
+            skip = ('<button onclick="document.body.innerText=\'Parcours terminé · 2 modules validés\'">'
+                    'Question suivante</button>' if self.server.allow_skip else "")
             self.reply("""<h1>Question 10 du test de confirmation</h1>
-                <input type=radio checked><button onclick="fetch('/count-submit')">Soumettre</button>""")
+                <input type=radio checked><button onclick="fetch('/count-submit')">Soumettre</button>""" + skip)
+        elif path == "/stuck":
+            self.server.reloads += 1
+            self.reply("<h1>Question bloquée</h1>" if self.server.reloads < 3 else "<h1>QCM terminé · 100 %</h1>")
+        elif path == "/context":
+            self.reply("""<h1>Test du contexte</h1><label><input type="checkbox">A</label>
+                        <label><input type="checkbox">B</label><p>Fin du test</p>""")
         elif path == "/active-question":
             previous = "".join(f'<label><input type="radio" name="old-{i}" checked>Ancien choix {i}</label>'
                                for i in range(110))
@@ -449,6 +499,13 @@ class Fixture(BaseHTTPRequestHandler):
                     self.reply(stream, kind="text/event-stream")
                 return
             action = {"action": "done", "evidence": "Retry fixture complete"}
+        elif "Question bloquée" in text:
+            self.server.reasoning_requests.append((data, request["chat_template_kwargs"]["reasoning_effort"]))
+            action = {"action": "blocked", "note": "The choices are missing."}
+        elif "Test du contexte" in text:
+            self.server.batch_requests.append(data)
+            action = ({"action": "done", "evidence": "Fin du test"} if find("B").get("state") else
+                      {"action": "batch", "actions": [click("A"), click("B")]})
         elif "Question groupée" in text:
             self.server.batch_requests.append(data)
             action = {"action": "batch", "actions": [
@@ -481,6 +538,9 @@ class Fixture(BaseHTTPRequestHandler):
             else:
                 action = click("Trois")
         elif "Question 10 du test de confirmation" in text or "Question 14 du test de rechargement" in text:
+            if data.get("unconfirmedSubmission"):
+                self.server.reasoning_requests.append((data, request["chat_template_kwargs"]["reasoning_effort"]))
+            # Deliberately propose a duplicate. The runtime must protect the first submission.
             action = click("Soumettre")
         elif "Question 15 · 1 validation" in text:
             action = click("Terminer le test de rechargement")
@@ -552,7 +612,8 @@ class Fixture(BaseHTTPRequestHandler):
             action = click("Ouvrir le QCM")
         elif "Question radio" in text:
             if getattr(self.server, "group_radio", False) and not find("Quatre").get("state"):
-                action = {"action": "batch", "actions": [click("Quatre"), click("Valider la réponse")]}
+                action = {"action": "batch", "actions": [click("Quatre"),
+                          click("Soumettre" if "Soumettre" in text else "Valider la réponse")]}
                 self.server.batch_requests.append(data)
             else:
                 action = click("Valider la réponse") if find("Quatre").get("state") else click("Quatre")
@@ -586,6 +647,50 @@ class Fixture(BaseHTTPRequestHandler):
 
 
 class DecisionTests(unittest.IsolatedAsyncioTestCase):
+    def test_chrome_close_waits_for_exiting_process(self):
+        for exited in (True, False):
+            with self.subTest(exited=exited), patch("cqmaster.chrome_pipe._winapi") as windows:
+                pipe = ChromePipe.__new__(ChromePipe)
+                pipe.process, pipe.reader, pipe.writer = 42, Mock(), Mock()
+                windows.WaitForSingleObject.side_effect = [
+                    windows.WAIT_TIMEOUT, 0 if exited else windows.WAIT_TIMEOUT,
+                ]
+                windows.TerminateProcess.side_effect = PermissionError()
+                if exited:
+                    pipe.close()
+                else:
+                    with self.assertRaises(PermissionError):
+                        pipe.close()
+                windows.CloseHandle.assert_called_once_with(42)
+                self.assertIsNone(pipe.process)
+
+    async def test_browser_retry_reopens_until_available(self):
+        session = Session(config.Mission("Restart", "https://example.org"), lambda *_: None)
+        with (patch.object(session, "run_browser", side_effect=[BrowserError("Offline")] * 6 + [None]) as run,
+              patch.object(session, "timed_wait", new_callable=AsyncMock) as wait):
+            await session.run(config.Settings(), False)
+        self.assertEqual(run.await_count, 7)
+        self.assertEqual([call.args[0] for call in wait.await_args_list], [5, 15, 30, 60, 60, 60])
+
+    def test_batch_delay_is_a_minimum_and_count_includes_each_gesture(self):
+        mission = config.Mission("Delay", "https://example.org")
+        self.assertEqual(mission.batch_delay, 1)
+        mission.answer_delay = 4
+        self.assertEqual(mission.batch_delay, 4)
+        self.assertEqual(Session.action_count({"action": "pair"}), 2)
+        self.assertEqual(Session.action_count({"action": "match", "pairs": [{}, {}]}), 4)
+        self.assertEqual(Session.action_count({"action": "batch", "actions": [{}, {}, {}]}), 3)
+
+    async def test_cancelled_click_releases_mouse(self):
+        tab = Tab(None, "quiz", "https://example.org")
+        with patch.object(Tab, "mouse", new_callable=AsyncMock) as mouse:
+            clicking = asyncio.create_task(tab.click(12, 14, hold=2))
+            await asyncio.sleep(.01)
+            clicking.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await clicking
+            self.assertEqual([call.args[0] for call in mouse.await_args_list], ["mousePressed", "mouseReleased"])
+
     def test_batch_format_and_json_fallback(self):
         controls = [{"id": 1, "submit": True, "disabled": True}, {"id": 2, "kind": "button"},
                     {"id": 3, "kind": "radio", "state": False}, {"id": 4, "options": [{"index": 1}]}]
@@ -1037,6 +1142,60 @@ class DesktopFlow(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(CourseNotes(config.Mission("Autre", job.url)).entries, [])
         self.assertEqual(CourseNotes(config.Mission("Autre", job.url + "/other", id=job.id)).entries, [])
 
+    async def test_paced_batch_waits_for_site_without_extra_inference(self):
+        self.server.group_radio = True
+        job = config.Mission("Slow quiz", self.address + "/slow-quiz", mode="auto", max_steps=2)
+        events = []
+        session = Session(job, lambda _, kind, value: events.append((kind, value)) if kind != "preview" else None)
+        await asyncio.wait_for(session.run(self.settings, False), 45)
+        self.assertEqual(events[-1], ("state", "done"), events)
+        self.assertEqual(len(self.server.batch_requests), 1)
+        self.assertIn(("countdown", 1), events)
+        self.assertIn("1. Quatre\n2. Wait 1 s\n3. Soumettre", [v["plan"] for k, v in events if k == "turn"])
+
+    async def test_nested_quiz_scroll_uses_nearest_panel_and_checks_movement(self):
+        job = config.Mission("Nested", self.address + "/nested-quiz")
+        session = Session(job, lambda *_: None)
+        context = await session.open_browser()
+        try:
+            tab = await context.initial_tab()
+            for suffix in ("", "?wheel", "?locked", "?coordinates"):
+                with self.subTest(suffix=suffix):
+                    await tab.goto(job.url + suffix)
+                    await tab.command("Page.bringToFront")
+                    page, _ = await session.active_page(context)
+                    obs = Observation(page, job)
+                    try:
+                        area = (await obs.read())[0]
+                        self.assertEqual(area["activeQuestion"], "Question 1")
+                        panel = next(r for r in area["scrollRegions"] if r.get("currentQuestion"))
+                        self.assertEqual(panel["label"], "QCM")
+                        self.assertEqual(panel["height"], 240)
+                        action = {"action": "scroll", "direction": "down"}
+                        if suffix == "?coordinates":
+                            action.update(x=150, y=200)
+                        if suffix == "?locked":
+                            with self.assertRaises(NoVisibleEffect):
+                                await obs.act(action)
+                            continue
+                        result = await obs.act(action)
+                        self.assertIn("wheel" if suffix == "?wheel" else "panel", result)
+                    finally:
+                        await obs.close()
+                    fresh = Observation(page, job)
+                    try:
+                        area = (await fresh.read())[0]
+                        self.assertEqual(area["activeQuestion"], "Question 2")
+                        self.assertEqual(area["scroll"], 0)
+                        for region in area["scrollRegions"]:
+                            self.assertEqual(region["position"], 180 if region["label"] == "QCM" else 0)
+                        up = await fresh.act({"action": "scroll", "direction": "up", "region": panel["id"]})
+                        self.assertIn("180 → 0 px", up)
+                    finally:
+                        await fresh.close()
+        finally:
+            await context.close()
+
     async def test_batch_radio_and_submit_use_one_step(self):
         self.server.group_radio = True
         job = config.Mission("Radio", self.address + "/b", mode="auto", max_steps=3)
@@ -1046,7 +1205,7 @@ class DesktopFlow(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(events[-1], ("state", "done"), events)
         self.assertEqual(len(self.server.batch_requests), 1)
         self.assertEqual([v for k, v in events if k == "step"], [(1, 3), (2, 3), (3, 3)])
-        self.assertIn("1. Quatre\n2. Valider la réponse", [v["plan"] for k, v in events if k == "turn"])
+        self.assertIn("1. Quatre\n2. Wait 1 s\n3. Valider la réponse", [v["plan"] for k, v in events if k == "turn"])
 
     async def test_batch_one_decision_with_delayed_submit_and_confirmation(self):
         events = []
@@ -1318,6 +1477,9 @@ class DesktopFlow(unittest.IsolatedAsyncioTestCase):
         session.draft_tab = page.target
         with patch.object(session, "active_page", side_effect=AssertionError("The quiz should stay open")):
             self.assertFalse(await session.recover_chrome(None, CHROME_RECOVERY_LIMIT, page, unreadable=True))
+            self.assertFalse(await session.retry_page(None, page, session.revision, None))
+            session.draft_tab = None
+            self.assertFalse(await session.retry_page(None, page, session.revision, "pending"))
 
 
     async def test_verification_timeouts_do_not_reload_a_readable_quiz(self):
@@ -1466,22 +1628,56 @@ class DesktopFlow(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any("réponse incorrecte." in entry.get("feedback", []) for entry in previous))
         self.assertTrue(QuestionMemory(mission).records)
 
+    async def test_context_reset_counts_individual_batch_choices(self):
+        mission = config.Mission("Context", self.address + "/context", mode="auto", max_steps=2)
+        events = []
+        session = Session(mission, lambda _, kind, value: events.append((kind, value)) if kind != "preview" else None)
+        with patch("cqmaster.runtime.CONTEXT_RESET_ACTIONS", 2):
+            await asyncio.wait_for(session.run(self.settings, False), 60)
+        self.assertEqual(events[-1], ("state", "done"), events)
+        self.assertIn(("log", "Refreshing AI context after 2 actions."), events)
+        _, second = self.server.batch_requests
+        self.assertEqual(second["recentHistory"], [])
+        self.assertNotIn("questionMemory", second)
+        self.assertTrue(QuestionMemory(mission).records)
+
+    async def test_stuck_quiz_retries_xhigh_and_reloads_without_spending_steps(self):
+        mission = config.Mission("Recovery", self.address + "/stuck", mode="auto", max_steps=2)
+        events = []
+        self.server.reloads = 0
+        session = Session(mission, lambda _, kind, value: events.append((kind, value)) if kind != "preview" else None)
+        with patch("cqmaster.runtime.RECOVERY_DELAYS", (.05, .1)):
+            await asyncio.wait_for(session.run(self.settings, False), 75)
+        self.assertEqual(events[-1], ("state", "done"), events)
+        self.assertNotIn(("state", "login"), events)
+        self.assertEqual(self.server.reloads, 3)
+        self.assertTrue(any(effort == "xhigh" for _, effort in self.server.reasoning_requests))
+        self.assertEqual({v for k, v in events if k == "step"}, {(1, 2)})
+
+    @patch("cqmaster.runtime.SUBMISSION_GRACE_SECONDS", .15)
     async def test_unconfirmed_submission_is_not_replayed_after_restart(self):
         mission = config.Mission("Pending", self.address + "/no-submit-effect")
         self.server.submit_count = 0
         for restart in (False, True):
             events = []
-            session = Session(mission, lambda _, kind, value: events.append(value) if kind == "intervention" else None)
+            self.server.reasoning_requests.clear()
+            self.server.allow_skip = restart
+            session = Session(mission, lambda _, kind, value: events.append((kind, value)) if kind != "preview" else None)
             task = asyncio.create_task(session.run(self.settings, False))
-            self.server.vision_seen.clear()
             try:
-                async with asyncio.timeout(45):
-                    while not task.done() and not any("outcome is unknown" in (msg or "") for msg in events):
-                        await asyncio.sleep(.1)
-                self.assertFalse(task.done())
-                self.assertEqual(self.server.submit_count, 1)
                 if restart:
-                    self.assertFalse(self.server.vision_seen.is_set())
+                    await asyncio.wait_for(task, 60)
+                    self.assertEqual(events[-1], ("state", "done"), events)
+                    self.assertTrue(any("remains unverified" in v for k, v in events if k == "log"))
+                else:
+                    async with asyncio.timeout(60):
+                        while not task.done() and len(self.server.reasoning_requests) < 2:
+                            await asyncio.sleep(.1)
+                    self.assertFalse(task.done(), events)
+                self.assertNotIn(("state", "login"), events)
+                self.assertTrue(self.server.reasoning_requests)
+                self.assertEqual(self.server.reasoning_requests[0][1], "xhigh")
+                self.assertEqual(self.server.submit_count, 1)
             finally:
                 task.cancel()
                 await task
