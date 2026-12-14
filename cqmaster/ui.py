@@ -31,7 +31,7 @@ from .runtime import Runtime
 
 
 BUSY = {"opening", "login", "running", "paused", "stopping"}
-VERSION = "2.1.2"
+VERSION = "2.2.0"
 ASSETS = Path(__file__).with_name("desktop")
 ACTIVITY = logging.getLogger("cqmaster.activity")
 ACTIVITY.setLevel(logging.INFO)

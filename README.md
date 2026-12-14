@@ -18,7 +18,7 @@ Open **Settings**, enter the local API address, and select **Discover models**. 
 
 The default address is `http://pop-os-comfyui.tail917fd3.ts.net:8080`. Windows must be able to reach it over your Tailscale network. CQMaster sends a browser screenshot with each decision, so the selected model must accept images.
 
-With automatic reasoning, CQMaster uses fast navigation and light reasoning for quiz answers and action retries. Goal mode checks answers in the submission decision. Auto quiz mode also requests a deep review before submission when needed. Both modes use deep review for uncertain or rejected answers. Advanced Logs show API fallbacks.
+With automatic reasoning, CQMaster uses fast navigation and light reasoning for quiz answers and action retries. Both modes can select and submit an answer in a single AI response. Uncertain or rejected answers trigger a deeper review. Auto mode also reviews separate submission decisions when needed. Advanced Logs show API fallbacks.
 
 ## Workspace
 
@@ -34,7 +34,9 @@ The zoom selector adjusts the interface independently of the course page. **Auto
 
 In **Edit session**, open **Sign-in credentials** to save a username and password. NetAcad courses use `https://auth.netacad.com` by default. For other providers, enter the separate sign-in address if needed. With **Start**, CQMaster can fill and submit an email page followed by a password page, then continue when the quiz loads. If the site asks for verification or needs manual input, use the browser panel and select **Continue** when back on the quiz. **Fill saved sign-in** is also available in the manual browser panel. Windows encrypts the credentials for the current Windows user.
 
-Set **Wait before validating an answer** in the session settings to delay automated submissions. CQMaster shows the countdown in the browser panel and rereads the question if it changes before validation.
+On a single question, the model can group up to 12 actions into one step. It can select a radio button, toggle several checkboxes or choose list options and finish with one submission. Chrome applies the actions in order. CQMaster checks the selections between actions and discards the remaining actions if the question changes or a selection fails. Other sessions can use the AI while Chrome applies the choices. The next decision reads the site's feedback. Expand **Reasoning & responses** to see the proposed actions.
+
+Set **Wait before validating an answer** in the session settings to delay automated submissions. The countdown starts after the choices are made. **Control Chrome** cancels the remaining actions and leaves the current selections in place.
 
 CQMaster first retries the open quiz in place when the browser reports a problem. It can reload the tab once per run if the same page stays unreadable after checking its browser connection. When it sees selected answers that have not been submitted, it keeps the quiz tab open to preserve them. **Continue** uses the same recovery steps.
 

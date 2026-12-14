@@ -155,8 +155,11 @@
             submit, disabled, priority});
     }
     candidates.sort((a, b) => b.priority - a.priority);
+    const forms = all("form");
     for (const {el, active, onScreen, label, kind, drag, drop, side, submit, disabled} of candidates.slice(0, 85)) {
         const item = {label, kind, visible: onScreen};
+        const form = el.form || el.closest("form");
+        if (form && (submit || el.matches(answerSelector))) item.form = forms.indexOf(form) + 1;
         if (side) item.matchSide = side;
         if (submit) item.submit = true;
         if (disabled) item.disabled = true;

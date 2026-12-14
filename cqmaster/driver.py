@@ -1,5 +1,6 @@
 import asyncio
 import base64
+from collections import Counter, defaultdict
 import hashlib
 from contextlib import suppress
 from io import BytesIO
@@ -186,6 +187,8 @@ class Observation:
             target = self.targets.get(number) if type(number) is int else None
             return target[-1]["label"] if target else None
 
+        if action["action"] == "batch":
+            return [self.action_choices(item) for item in action["actions"] if not self.submits_answer(item)]
         if action["action"] in {"match", "pair", "drag"}:
             return [[label(pair.get("source")), label(pair.get("destination"))]
                     for pair in action.get("pairs", [action])]
@@ -361,7 +364,7 @@ class Observation:
 
     def is_answer_action(self, action):
         kind = action["action"]
-        if kind in {"choose", "pair", "match", "drag"}:
+        if kind in {"batch", "choose", "pair", "match", "drag"}:
             return True
         if kind not in {"click", "point"}:
             return False
@@ -396,6 +399,8 @@ class Observation:
                 await self.choose(target, action.get("option"))
                 return
             point = await self.control_point(target, scroll=True)
+            if can_continue and not can_continue():
+                raise PageChanged("Control changed before the click.")
             if before_click:
                 before_click()
             self.show_pointer(point, "click")
@@ -718,3 +723,89 @@ class Observation:
         self.show_pointer((end_x, end_y), "drop")
         with suppress(BrowserError):
             await self.tab.mouse("mouseMoved", 0, 0)
+
+
+class AnswerBatch:
+    """Validate the entire plan up front and bind each action to the latest DOM."""
+
+    def __init__(self, observation, actions):
+        self.actions = actions
+        self.submit = observation.submits_answer(actions[-1])
+        self.screen = self.snapshot(observation)
+        self.frame, _, _, first = observation.get_target(actions[0]["target"])
+        self.targets = []
+        for index, item in enumerate(actions):
+            target = observation.get_target(item["target"])
+            control = target[-1]
+            if (target[0] != self.frame or control.get("form") != first.get("form")
+                    or control.get("href") or control.get("matchSide")):
+                raise InvalidAction("Batch only answers and their submit button in a single quiz area.")
+            if observation.submits_answer(item):
+                if index != len(actions) - 1:
+                    raise InvalidAction("Submission must be the last action in a batch.")
+            elif control.get("disabled") or control.get("submit"):
+                raise InvalidAction("Use enabled answer controls before submitting.")
+            elif item["action"] == "choose":
+                if not any(opt["index"] == item["option"] and not opt["disabled"]
+                           for opt in control.get("options", [])):
+                    raise InvalidAction("Choose an available option from this list.")
+            elif (control["kind"] not in {"radio", "checkbox"} or
+                  control.get("state") not in (True, False, "true", "false") or
+                  control["kind"] == "radio" and control["state"] in (True, "true")):
+                raise InvalidAction("Batch clicks require a checkbox or an unselected radio answer.")
+            self.targets.append(control)
+        self.planned = {self.identity(control) for control in self.targets}
+        self.untouched = self.other_selections(observation)
+        self.resolve(observation, 0)
+
+    @staticmethod
+    def snapshot(observation):
+        areas = {frame: (data["questionId"], observation.page_content(data))
+                 for frame, (_, _, data) in observation.readings.items()}
+        return areas, observation.submission_feedback()
+
+    @staticmethod
+    def identity(control):
+        return (control["kind"], control["label"], control.get("form"), control.get("group"), control.get("href"),
+                control.get("submit"), tuple(opt["label"] for opt in control.get("options", [])))
+
+    def other_selections(self, observation):
+        # A radio click may clear its previous answer. Independent checkboxes
+        # and lists must not change silently while we apply the plan.
+        return Counter((self.identity(control), control.get("state"),
+                        tuple(opt["selected"] for opt in control.get("options", [])))
+                       for frame, _, _, control in observation.targets.values()
+                       if frame == self.frame and (control["kind"] == "checkbox" or "options" in control)
+                       and self.identity(control) not in self.planned)
+
+    def resolve(self, current, completed):
+        if self.snapshot(current) != self.screen:
+            raise PageChanged("The question changed. Discarding the rest of the batch.")
+        if self.other_selections(current) != self.untouched:
+            raise InvalidAction("Other selections changed during the batch. Check the current answers.")
+        by_identity = defaultdict(list)
+        for number, (frame, _, _, control) in current.targets.items():
+            if frame == self.frame:
+                by_identity[self.identity(control)].append((number, control))
+        next_action = None
+        for index, (item, original) in enumerate(zip(self.actions, self.targets)):
+            matches = by_identity[self.identity(original)]
+            if len(matches) != 1:
+                raise InvalidAction("A batch target is missing or ambiguous. Use individual actions.")
+            number, control = matches[0]
+            if index == completed:
+                next_action = {**item, "target": number}
+            if self.submit and index == len(self.actions) - 1:
+                continue
+            if item["action"] == "choose":
+                selected = [opt["index"] for opt in control["options"] if opt["selected"]]
+                expected = ([item["option"]] if index < completed else
+                            [opt["index"] for opt in original["options"] if opt["selected"]])
+            else:
+                selected = control.get("state") in (True, "true")
+                expected = (original["state"] in (True, "true")) != (index < completed)
+                if control.get("state") not in (True, False, "true", "false"):
+                    raise InvalidAction("The current answer state is unknown.")
+            if selected != expected:
+                raise InvalidAction("The selected answers differ from the plan. Check the current choices.")
+        return next_action

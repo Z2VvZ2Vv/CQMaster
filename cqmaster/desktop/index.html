@@ -266,7 +266,7 @@
         </label>
         <label class="field answer-delay-field"><span>Wait before validating an answer</span>
           <span class="duration-input"><input name="answer_delay" type="number" min="0" max="300" step="1" value="0" required aria-describedby="answer-delay-help"><span>seconds</span></span>
-          <small id="answer-delay-help">Use 0 for immediate validation.</small>
+          <small id="answer-delay-help">The delay starts after selecting the answers. Use 0 for immediate validation.</small>
         </label>
         <details id="session-credentials" class="advanced">
           <summary>Sign-in credentials</summary>
@@ -279,7 +279,7 @@
         <details id="advanced" class="advanced">
           <summary>Advanced options</summary>
           <label class="field" id="step-setting"><span>Maximum steps</span><input name="max_steps" type="number" min="1" max="1000" aria-describedby="step-setting-help" required></label>
-          <p id="step-setting-help" class="step-setting-help">Auto mode stops at this limit.</p>
+          <p id="step-setting-help" class="step-setting-help">A group of actions from one AI response counts as one step.</p>
           <label class="field"><span>Additional course addresses <small>Separate addresses with spaces</small></span><input name="extra_sites" spellcheck="false"></label>
         </details>
         <p class="form-status" id="mission-status" role="status" hidden></p>

@@ -25,6 +25,16 @@ Change the selection if needed. Describe correctness as verified only after the
 quiz confirms it.
 
 Available actions
+- {"action":"batch","actions":[{"action":"click","target":3},{"action":"click","target":1}]}
+  Prefer this for a complete answer on one question. For example, 3 is the radio
+  answer and 1 is its Submit button. Check the answer now and include submission
+  in this same response when ready. Use 2 to 12 ordered actions in one area
+  and the same form. Never mix controls from different forms.
+  Click only radio or checkbox IDs that need changing, or use choose with a list
+  ID and option index. Use each ID once. You may finish with one click on the
+  question's "submit" control, even if disabled until the choices are made.
+  Never batch navigation or a guess about a new screen. If the question is
+  incomplete, inspect it first. Set needs_review on the whole batch if unsure.
 - {"action":"click","target":3} clicks a button, checkbox, radio button, link or other visible control.
 - {"action":"choose","target":3,"option":1} selects an option from a control that contains an "options" array.
 - {"action":"scroll","direction":"down"} scrolls down. Use "up" to scroll back.
@@ -34,7 +44,7 @@ Available actions
   Use coordinates from 0 to 999 from the upper-left corner of the screenshot.
   Submit using the enabled control ID labelled Submit, Soumettre or Validate.
   A point labelled as submission will only work when a unique visible submit control can be identified.
-  Controls marked "disabled" are unavailable until the quiz changes.
+  Only a final batch submission can target a currently disabled button.
 - {"action":"pair","source":3,"destination":8} clicks one category and then its matching possibility.
   Use the IDs marked "category" and "possibility"; they can be scrolled into view.
 - {"action":"match","pairs":[{"source":3,"destination":8},{"source":4,"destination":7}]}
@@ -56,13 +66,13 @@ Available actions
 Read the current question and instructions. The first image is the browser view.
 Extra images are complete illustrations from the same question, even when clipped in the viewport.
 Scroll within the quiz panel if an illustration or the question text is clipped.
-For a checkbox or radio answer, return "click" with the ID of the answer itself.
+For a checkbox or radio answer, use "click" with the ID of the answer itself.
 For click and choose, put the integer target immediately after action. Never omit it.
 Use the current controls, never IDs from history. Prefer visible enabled controls.
 Other questions may have identical offscreen options. Use an offscreen ID only
 when it belongs to the current question and no visible equivalent exists.
 In a dialog, use its controls first. Never click an already selected radio.
-Focus on the next action. Reuse earlier reasoning if the question and its evidence are unchanged.
+Reuse earlier reasoning if the question and its evidence are unchanged.
 Set all applicable checkboxes and list choices. Before submitting, compare the selected answers with the
 question and illustration. On Category / Possibility exercises, select a category first,
 then select the corresponding possibility. Use "pair" for identifiable controls, or
@@ -93,11 +103,13 @@ TEXT = {"type": "string"}
 POINT = {"type": "object", "properties": {"x": INTEGER, "y": INTEGER},
          "required": ["x", "y"], "additionalProperties": False}
 GESTURE_TARGET = {"anyOf": [INTEGER, POINT]}
+MAX_BATCH = 12
 PAIR = {"type": "object", "properties": {"source": INTEGER, "destination": INTEGER},
         "required": ["source", "destination"], "additionalProperties": False}
 PROGRESS = {"type": "object", "properties": {"percent": INTEGER, "basis": TEXT},
             "required": ["percent", "basis"], "additionalProperties": False}
 ACTION_FIELDS = {
+    "batch": {},
     "click": {"target": INTEGER},
     "choose": {"target": INTEGER, "option": INTEGER},
     "scroll": {"direction": {"enum": ["up", "down"]}},
@@ -110,11 +122,55 @@ ACTION_FIELDS = {
 }
 
 
+def batch_format(controls):
+    clicks, lists, submissions = [], [], []
+    for item in controls:
+        if item.get("submit"):
+            submissions.append(item["id"])
+        elif not item.get("disabled"):
+            if item.get("options"):
+                lists.append(item["id"])
+            elif (item.get("kind") == "checkbox" and item.get("state") in (True, False, "true", "false")
+                  or item.get("kind") == "radio" and item.get("state") in (False, "false")):
+                clicks.append(item["id"])
+    if len(clicks) + len(lists) + bool(submissions) < 2:
+        return None
+    variants = []
+    for name, ids in (("click", sorted(clicks + submissions)), ("choose", lists)):
+        if ids:
+            fields = {"action": {"enum": [name]}, **ACTION_FIELDS[name],
+                      "target": {"type": "integer", "enum": ids}}
+            variants.append({"type": "object", "properties": fields, "required": list(fields),
+                             "additionalProperties": False})
+    return {"type": "array", "minItems": 2, "maxItems": MAX_BATCH, "items": {"anyOf": variants}}
+
+
+def describe_batch(actions, controls):
+    targets = {control["id"]: control for control in controls}
+    lines = []
+    for index, item in enumerate(actions, 1):
+        target = targets.get(item["target"], {})
+        label = target.get("label") or f'#{item["target"]}'
+        if item["action"] == "choose":
+            option = next((opt["label"] for opt in target.get("options", []) if opt["index"] == item["option"]),
+                          f'#{item["option"]}')
+            label = f"{label} → {option}"
+        elif target.get("kind") == "checkbox" and target.get("state") in (True, "true"):
+            label = f"Uncheck {label}"
+        lines.append(f"{index}. {label}")
+    return "\n".join(lines)
+
+
 def action_format(goal, controls):
     # Use separate branches so a grammar cannot finish a click without a target.
     variants = []
     for name, fields in ACTION_FIELDS.items():
         properties = {"action": {"enum": [name]}, **fields}
+        if name == "batch":
+            actions = batch_format(controls)
+            if not actions:
+                continue
+            properties["actions"] = actions
         if name in {"click", "choose"}:
             ids = [item["id"] for item in controls if not item.get("disabled")
                    and (name == "click" or item.get("options"))]
@@ -124,8 +180,9 @@ def action_format(goal, controls):
         required = list(properties)
         if name == "scroll":
             properties.update(region=INTEGER, x=INTEGER, y=INTEGER)
-        properties.update(submit={"type": "boolean"}, needs_review={"type": "boolean"},
-                          answer=TEXT, note=TEXT)
+        if name != "batch":
+            properties["submit"] = {"type": "boolean"}
+        properties.update(needs_review={"type": "boolean"}, answer=TEXT, note=TEXT)
         if goal:
             properties["progress"] = {"anyOf": [{"type": "null"}, PROGRESS]}
             required.append("progress")
@@ -159,6 +216,20 @@ def decode_action(content):
     if action["action"] in {"click", "choose"} and type(action.get("target")) is not int:
         raise ModelError('Missing numeric target. Put "target" immediately after "action" '
                          'and use an integer ID from the current controls.')
+    if action["action"] == "batch":
+        items = action.get("actions")
+        if not isinstance(items, list) or not 2 <= len(items) <= MAX_BATCH or action.get("submit"):
+            raise ModelError(f"Provide 2 to {MAX_BATCH} actions with any submission as the final click.")
+        used = set()
+        for item in items:
+            if not isinstance(item, dict) or item.get("action") not in ("click", "choose"):
+                raise ModelError("Only click and choose are supported inside a batch.")
+            fields = ACTION_FIELDS[item["action"]]
+            if set(item) != {"action", *fields} or any(type(item[k]) is not int for k in fields):
+                raise ModelError("Use integer target and option IDs without extra fields in each batch action.")
+            if item["target"] in used:
+                raise ModelError("Use each target just once in a batch.")
+            used.add(item["target"])
     if action["action"] == "wait" and "seconds" in action:
         seconds = action["seconds"]
         if type(seconds) is not int or not 1 <= seconds <= 3600:
@@ -311,6 +382,7 @@ class LocalModel:
 
     async def decide(self, observation, image, retry_note="", *, step, effort="none", illustrations=()):
         label = f"Step {step} · AI request"
+        controls = [item for area in observation["areas"] for item in area["controls"]]
         message = {}
         action = None
         status = "Canceled"
@@ -323,6 +395,7 @@ class LocalModel:
             selection = action.get("answer") if action else None
             self.turn({"step": step, "effort": effort, "status": status,
                        "reasoning": reasoning[-8000:], "response": answer[-4000:],
+                       "plan": describe_batch(action["actions"], controls) if action and action["action"] == "batch" else "",
                        "summary": note[:800] if isinstance(note, str) else "",
                        "answer": selection[:2000] if isinstance(selection, str) else ""})
 
@@ -337,7 +410,6 @@ class LocalModel:
         }} for picture in illustrations)
         messages = [{"role": "system", "content": INSTRUCTIONS}, {"role": "user", "content": content}]
         try:
-            controls = [item for area in observation["areas"] for item in area["controls"]]
             schema = action_format(observation.get("mode") == "goal", controls)
             response = await self.complete(messages, label, schema=schema,
                                            effort=effort, on_update=publish)

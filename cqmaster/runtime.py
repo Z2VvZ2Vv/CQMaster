@@ -1,5 +1,5 @@
 import asyncio
-from collections import Counter, deque
+from collections import deque
 from contextlib import suppress
 from dataclasses import replace
 from importlib.metadata import version
@@ -14,7 +14,8 @@ from uuid import uuid4
 from . import config
 from .ai_queue import AIQueue
 from .chrome import BrowserError, BrowserSetupError, Chrome, DocumentChanged, VIEWPORT
-from .driver import BrowserIntervention, NeedUser, NoVisibleEffect, Observation, PageChanged, picture_changed, readable_url
+from .driver import (AnswerBatch, BrowserIntervention, NeedUser, NoVisibleEffect, Observation,
+                     PageChanged, picture_changed, readable_url)
 from .login import fill_form, sign_in_origins
 from .memory import CourseNotes, QuestionMemory
 from .model import InvalidAction, LocalModel, ModelError
@@ -41,6 +42,7 @@ class Session:
         self.emit = emit
         self.ai_queue = ai_queue
         self.task = None
+        self.inference = None
         self.lock = None
         self.gate = asyncio.Event()
         self.gate.set()
@@ -92,6 +94,8 @@ class Session:
         self.event("countdown", None)
         if state:
             self.gate.clear()
+            if self.inference is not None:
+                self.inference.cancel()
             self.event("intervention", message)
             self.event("state", state)
         else:
@@ -414,16 +418,17 @@ class Session:
 
     async def await_decision(self, decision, observation, revision):
         # Drop stale work during generation or while waiting for an inference slot.
-        task = asyncio.create_task(decision)
+        task = self.inference = asyncio.create_task(decision)
         try:
-            while not task.done():
+            while not task.done() and revision == self.revision:
                 await asyncio.wait({task}, timeout=2)
-                if revision != self.revision:
-                    raise PageChanged("Control changed during analysis.")
-                if not task.done() and await observation.changed():
+                if not task.done() and revision == self.revision and await observation.changed():
                     raise PageChanged("Page changed during inference. Canceling the stale request.")
+            if revision != self.revision:
+                raise PageChanged("Control changed during analysis.")
             return task.result()
         finally:
+            self.inference = None
             if not task.done():
                 task.cancel()
             await asyncio.gather(task, return_exceptions=True)
@@ -441,6 +446,50 @@ class Session:
                 self.event("phase", f"{label} · {previous // 60}:{previous % 60:02d}")
             await asyncio.sleep(min(.25, left))
         raise PageChanged("Manual control interrupted the wait.")
+
+    async def apply_choices(self, context, page, batch, revision):
+        """Return the verified final snapshot and optional click for the normal submission path."""
+        count = len(batch.actions)
+        choices = count - int(batch.submit)
+        for index in range(choices + 1):
+            if revision != self.revision:
+                raise PageChanged("Manual control interrupted the batch.")
+            if index == choices and batch.submit and self.mission.answer_delay:
+                # The last model screenshot predates the choices. Show the user
+                # what is about to be sent during the configured countdown.
+                with suppress(BrowserError):
+                    image = await page.screenshot()
+                    if image and revision == self.revision:
+                        self.event("preview", image)
+                await self.delay_submission(revision)
+            for delay in (0, .1, .2, .4):
+                if delay:
+                    await asyncio.sleep(delay)
+                if revision != self.revision:
+                    raise PageChanged("Manual control interrupted the batch.")
+                current = Observation(page, self.mission, self.show_pointer)
+                keep = False
+                try:
+                    await current.read()
+                    if (await self.active_page(context))[0] != page or revision != self.revision:
+                        raise PageChanged("Control or tab changed during the batch.")
+                    item = batch.resolve(current, index)
+                    if item and current.get_target(item["target"])[-1].get("disabled"):
+                        continue
+                    if index == choices:
+                        keep = True
+                        return current, item
+                    async with self.input_lock:
+                        if revision != self.revision:
+                            raise PageChanged("Manual control interrupted the batch.")
+                        self.event("phase", f"Selecting answers · {index + 1}/{count}")
+                        await current.act(item, lambda: revision == self.revision)
+                    break
+                finally:
+                    if not keep:
+                        await current.close()
+            else:
+                raise InvalidAction("The submit button is still disabled. Check the remaining choices.")
 
     async def drive(self, context, model):
         memory = QuestionMemory(self.mission)
@@ -661,13 +710,14 @@ class Session:
                     self.event("note", "Goal verified · " + " ".join(evidence.split())[:200])
                     return
                 answer = observation.is_answer_action(action)
-                submit = observation.submits_answer(action)
+                batch = AnswerBatch(observation, action["actions"]) if kind == "batch" else None
+                submit = batch.submit if batch else observation.submits_answer(action)
                 question = (revision, screen)
                 if answer and effort == "xhigh":
                     deliberated.append(question)
                 elif answer and reasoning == "auto":
                     needs_review = action.get("needs_review") is True and screen not in reviewed
-                    before_submit = (not goal_mode and submit and question not in deliberated
+                    before_submit = (not batch and not goal_mode and submit and question not in deliberated
                                      and observation.has_selected_answer())
                     if before_submit or needs_review or effort == "none":
                         self.event("log", f"Step {step} · proposal held for review before any browser input.")
@@ -711,7 +761,20 @@ class Session:
                     attempts.clear()
                     step += 1
                     continue
-                delayed = self.mission.answer_delay and submit
+                fingerprint = self.signature(frames, action)
+                if fingerprint in failed_gestures or repeat.count(fingerprint) >= 2:
+                    raise InvalidAction("This action already produced no progress on this screen. Choose a different action.")
+                started = clock()
+                choices = observation.action_choices(action)
+                dispatch_action = action
+                if batch:
+                    self.event("log", f"Step {step} · applying {len(batch.actions)} actions from one AI response.")
+                    feedback_pending = (revision, clock() + 8, feedback)
+                    original = observation
+                    observation, dispatch_action = await self.apply_choices(context, page, batch, revision)
+                    await original.close()
+                    feedback_now = observation.submission_feedback()
+                delayed = self.mission.answer_delay and submit and not batch
                 if delayed:
                     await self.delay_submission(revision)
                 async with self.input_lock:
@@ -725,15 +788,15 @@ class Session:
                             raise InvalidAction("The question layout changed. Use the current screenshot for the gesture.")
                     if revision != self.revision:
                         continue
-                    fingerprint = self.signature(frames, action)
-                    if fingerprint in failed_gestures or Counter(repeat)[fingerprint] >= 2:
-                        raise InvalidAction("This action already produced no progress on this screen. Choose a different action.")
                     repeat.append(fingerprint)
-                    self.event("phase", {"drag": "Dragging", "pair": "Matching the choices",
-                                        "match": "Matching the choices"}.get(kind, "Applying the action"))
+                    if batch:
+                        self.event("phase", (f"Submitting answer · {len(batch.actions)}/{len(batch.actions)}"
+                                             if submit else "Selections verified"))
+                    else:
+                        self.event("phase", {"drag": "Dragging", "pair": "Matching the choices",
+                                            "match": "Matching the choices"}.get(kind, "Applying the action"))
                     if answer:
                         feedback_pending = (revision, clock() + 8, feedback)
-                    choices = observation.action_choices(action)
                     LOG.info("[%s] question=%s action=%s choices=%s selected=%s", self.mission.id, key, kind,
                              choices, observation.selected_choices())
 
@@ -748,9 +811,8 @@ class Session:
                                             "question": observation.active_question()})
                         submission_pending = (page.target, revision, clock() + 15)
 
-                    started = clock()
                     if submit:
-                        dispatch = asyncio.create_task(observation.act(action, lambda: revision == self.revision,
+                        dispatch = asyncio.create_task(observation.act(dispatch_action, lambda: revision == self.revision,
                                                                        before_click=begin_submission))
                         try:
                             while not dispatch.done():
@@ -762,10 +824,10 @@ class Session:
                             if not dispatch.done():
                                 dispatch.cancel()
                                 await asyncio.gather(dispatch, return_exceptions=True)
-                    else:
+                    elif not batch:
                         await observation.act(action, lambda: revision == self.revision)
                     LOG.info("[%s] browser action %s %.0f ms question=%s target=%s", self.mission.id, kind,
-                             (clock() - started) * 1000, key, action.get("target"))
+                             (clock() - started) * 1000, key, (dispatch_action or {}).get("target"))
                     if answer and not submit and kind != "drag":
                         memory.record(key, {"action": kind, "choices": choices})
                     if submit and revision == self.revision and await self.confirm_submission(page, submission_pending):
@@ -930,7 +992,7 @@ class Session:
     @staticmethod
     def action_fields(action):
         return {key: action[key] for key in ("action", "target", "option", "direction", "region", "x", "y",
-                                             "source", "destination", "pairs") if key in action}
+                                             "source", "destination", "pairs", "actions") if key in action}
 
     @classmethod
     def signature(cls, frames, action=None):

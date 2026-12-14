@@ -13,7 +13,7 @@ from urllib.parse import parse_qs, urlsplit
 from cqmaster import config
 from cqmaster.ai_queue import AIQueue
 from cqmaster.chrome import BrowserError, Chrome, Tab
-from cqmaster.driver import Observation, PageChanged
+from cqmaster.driver import AnswerBatch, Observation, PageChanged
 from cqmaster.model import LocalModel, ModelError, action_format, decode_action
 from cqmaster.memory import CourseNotes, QuestionMemory
 from cqmaster.model import InvalidAction
@@ -44,6 +44,26 @@ class Fixture(BaseHTTPRequestHandler):
             }[asset.suffix])
         elif path == "/retry-stream":
             self.reply("<main>Retry fixture complete</main>")
+        elif path == "/batch":
+            self.reply("""<main><h1>Question groupée</h1>
+                <label><input id="a" type="checkbox">Deux</label>
+                <label><input id="b" type="checkbox">Quatre</label>
+                <select aria-label="Parité"><option>Choisir</option><option>Pair</option></select>
+                <button disabled>Envoyer</button>
+                <script>
+                const button = document.querySelector('button');
+                a.onchange = () => {
+                    if (location.search === '?change') document.querySelector('h1').textContent = 'Question suivante';
+                    else b.replaceWith(b.cloneNode(true));
+                };
+                document.querySelector('select').onchange = () => setTimeout(() => {
+                    button.disabled = false;
+                }, 140);
+                button.onclick = () => {
+                    if (a.checked && b.checked && document.querySelector('select').selectedIndex === 1 &&
+                        confirm('Envoyer la réponse ?')) document.body.innerHTML = '<h1>Score final : 1/1</h1>';
+                };
+                </script></main>""")
         elif path in {"/live-a", "/live-b"}:
             color = "#c8ebf8" if path == "/live-a" else "#f8dfc8"
             self.reply(f"""<body style="background:{color};font:30px Segoe UI;padding:7%">
@@ -429,6 +449,12 @@ class Fixture(BaseHTTPRequestHandler):
                     self.reply(stream, kind="text/event-stream")
                 return
             action = {"action": "done", "evidence": "Retry fixture complete"}
+        elif "Question groupée" in text:
+            self.server.batch_requests.append(data)
+            action = {"action": "batch", "actions": [
+                click("Deux"), click("Quatre"), {"action": "choose", "target": find("Parité")["id"], "option": 1},
+                click("Envoyer")], "answer": "Deux et quatre sont pairs.", "progress": None,
+                "needs_review": self.server.correct_on_review and not data.get("answerReview")}
         elif "Live lesson" in text:
             self.server.live_requests.append(text)
             action = {"action": "wait", "seconds": 300}
@@ -525,7 +551,11 @@ class Fixture(BaseHTTPRequestHandler):
                 self.server.barrier.wait(timeout=15)
             action = click("Ouvrir le QCM")
         elif "Question radio" in text:
-            action = click("Valider la réponse") if find("Quatre").get("state") else click("Quatre")
+            if getattr(self.server, "group_radio", False) and not find("Quatre").get("state"):
+                action = {"action": "batch", "actions": [click("Quatre"), click("Valider la réponse")]}
+                self.server.batch_requests.append(data)
+            else:
+                action = click("Valider la réponse") if find("Quatre").get("state") else click("Quatre")
         elif "Question avec liste" in text:
             select = next(control for control in controls if control["kind"] == "select")
             action = click("Valider le module") if select["options"][1]["selected"] else {
@@ -556,6 +586,46 @@ class Fixture(BaseHTTPRequestHandler):
 
 
 class DecisionTests(unittest.IsolatedAsyncioTestCase):
+    def test_batch_format_and_json_fallback(self):
+        controls = [{"id": 1, "submit": True, "disabled": True}, {"id": 2, "kind": "button"},
+                    {"id": 3, "kind": "radio", "state": False}, {"id": 4, "options": [{"index": 1}]}]
+        branches = action_format(True, controls)["json_schema"]["schema"]["anyOf"]
+        batch = next(b for b in branches if b["properties"]["action"]["enum"] == ["batch"])
+        self.assertIn("progress", batch["required"])
+        variants = batch["properties"]["actions"]["items"]["anyOf"]
+        self.assertEqual([v["properties"]["target"]["enum"] for v in variants], [[1, 3], [4]])
+        click = {"action": "click", "target": 3}
+        submit = {"action": "click", "target": 1}
+        for items in (None, [], [click], [click, click], [click, {"action": "back"}], [click, 2],
+                      [click, dict(submit, target=True)], [click, dict(submit, submit=True)],
+                      [click, {"action": "choose", "target": 4}], [dict(click, target=i) for i in range(13)]):
+            with self.subTest(items=items), self.assertRaises(ModelError):
+                decode_action(json.dumps({"action": "batch", "actions": items}))
+
+    def test_batch_rebinds_ids_and_checks_all_selections(self):
+        obs = Observation(None, None)
+        def checkbox(label):
+            return {"kind": "checkbox", "label": label, "state": False}
+
+        one, two, three = map(checkbox, ("One", "Two", "Three"))
+        obs.targets = {i: ("frame", None, i, item) for i, item in enumerate((one, two, three), 1)}
+        actions = [{"action": "click", "target": n} for n in (1, 2)]
+        batch = AnswerBatch(obs, actions)
+        current = Observation(None, None)
+        current.targets = {8: ("frame", None, 1, dict(one, state=True)), 9: obs.targets[2], 10: obs.targets[3]}
+        self.assertEqual(batch.resolve(current, 1), {"action": "click", "target": 9})
+        current.targets[9] = ("frame", None, 2, dict(two, state=True))
+        self.assertIsNone(batch.resolve(current, 2))
+        current.targets[10] = ("frame", None, 3, dict(three, state=True))
+        with self.assertRaisesRegex(InvalidAction, "Other selections"):
+            batch.resolve(current, 2)
+        two["form"] = 2
+        with self.assertRaises(InvalidAction):
+            AnswerBatch(obs, actions)
+        obs.targets[2] = obs.targets[1]
+        with self.assertRaisesRegex(InvalidAction, "ambiguous"):
+            AnswerBatch(obs, actions)
+
     async def test_wait_validation_and_manual_interrupt(self):
         for value in (0, -5, True, 1.5, "12", 3601):
             with self.assertRaises(ModelError):
@@ -596,6 +666,23 @@ class DecisionTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(PageChanged):
             await asyncio.wait_for(session.await_decision(generate(), observation, session.revision), 5)
         self.assertTrue(canceled.is_set())
+
+    async def test_manual_takeover_releases_ai_slot_immediately(self):
+        queue = AIQueue(1, lambda *_: None)
+        session = Session(config.Mission("Test", "https://example.org"), lambda *_: None, queue)
+        started = asyncio.Event()
+
+        async def generate(_):
+            started.set()
+            await asyncio.Event().wait()
+
+        request = queue.run("owner", "First", generate, lambda *_: None)
+        decision = asyncio.create_task(session.await_decision(request, AsyncMock(), session.revision))
+        await asyncio.wait_for(started.wait(), 1)
+        session.set_manual("paused")
+        with self.assertRaises(PageChanged):
+            await asyncio.wait_for(decision, 1)
+        self.assertFalse(queue.active)
 
 
 class SessionSettings(unittest.TestCase):
@@ -831,6 +918,8 @@ class DesktopFlow(unittest.IsolatedAsyncioTestCase):
         try:
             tab = await context.initial_tab()
             await tab.goto(job.url)
+            # The overview only requests previews when its document is visible.
+            await tab.command("Page.bringToFront")
 
             async def evaluate(expression):
                 reply = await tab.command("Runtime.evaluate", {"expression": expression, "returnByValue": True,
@@ -846,7 +935,8 @@ class DesktopFlow(unittest.IsolatedAsyncioTestCase):
                                {id:"test2",name:"English",mode:"auto",host:"localhost",state:"done"}],
                     ai: {active:[{owner:"test",startedAt:1}],waiting:[],now:3},
                     detail: {step:[4,150],phase:"Reading",logs:[],lastNote:"Question 3",turns:show ?
-                        [{step:4,status:"Receiving",reasoning:"Details here",effort:"low"}] : []}
+                        [{step:4,status:"Complete",reasoning:"Details here",effort:"low",
+                          plan:"1. Quatre\\n2. Envoyer"}] : []}
                 })};
                 await refresh();
             })()""")
@@ -855,8 +945,14 @@ class DesktopFlow(unittest.IsolatedAsyncioTestCase):
                 const result = [$('overview-view').hidden, list.children.length, list.querySelector('progress').value];
                 const img = list.querySelector('.live-screen img');
                 const jpeg = document.createElement('canvas').toDataURL('image/jpeg').split(',')[1];
+                // The tile becomes visible in its load handler. decode() may
+                // wait for a render frame that a hidden headless tab never gets.
+                const loaded = new Promise((resolve, reject) => {
+                    img.addEventListener('load', resolve, {once: true});
+                    img.addEventListener('error', reject, {once: true});
+                });
                 updatePreviews({test:{version:5,jpeg}});
-                await img.decode();
+                await loaded;
                 result.push(img.hidden, visiblePreviews()?.test, list.querySelectorAll('.live-screen img').length);
                 $('session-search').value = 'cisco';
                 $('session-search').dispatchEvent(new Event('input'));
@@ -883,6 +979,7 @@ class DesktopFlow(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Details here", await evaluate("""(async () => {
                 $('reasoning-panel').open = true; await refresh(); return $('ai-turns').textContent;
             })()"""))
+            self.assertIn("1. Quatre\n2. Envoyer", await evaluate("$('ai-turns').textContent"))
             manual = await evaluate("""(() => {
                 const m = session();
                 m.state = 'paused';
@@ -939,6 +1036,90 @@ class DesktopFlow(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(notes.entries[0]["section"], "1.7.6 Cloud")
         self.assertEqual(CourseNotes(config.Mission("Autre", job.url)).entries, [])
         self.assertEqual(CourseNotes(config.Mission("Autre", job.url + "/other", id=job.id)).entries, [])
+
+    async def test_batch_radio_and_submit_use_one_step(self):
+        self.server.group_radio = True
+        job = config.Mission("Radio", self.address + "/b", mode="auto", max_steps=3)
+        events = []
+        session = Session(job, lambda _, kind, value: events.append((kind, value)) if kind != "preview" else None)
+        await asyncio.wait_for(session.run(self.settings, False), 45)
+        self.assertEqual(events[-1], ("state", "done"), events)
+        self.assertEqual(len(self.server.batch_requests), 1)
+        self.assertEqual([v for k, v in events if k == "step"], [(1, 3), (2, 3), (3, 3)])
+        self.assertIn("1. Quatre\n2. Valider la réponse", [v["plan"] for k, v in events if k == "turn"])
+
+    async def test_batch_one_decision_with_delayed_submit_and_confirmation(self):
+        events = []
+        job = config.Mission("Batch", self.address + "/batch", mode="auto", max_steps=2)
+        session = Session(job, lambda _, kind, value: events.append((kind, value)) if kind != "preview" else None)
+        await asyncio.wait_for(session.run(self.settings, False), 45)
+        self.assertEqual(events[-1], ("state", "done"), events)
+        self.assertEqual(len(self.server.batch_requests), 1)
+        self.assertEqual([v for k, v in events if k == "step"], [(1, 2), (2, 2)])
+        self.assertIn(("log", "Confirmed the quiz submission in Chrome."), events)
+        journal = next(iter(QuestionMemory(job).records.values()))
+        self.assertEqual(journal[-2]["selected"], ["Deux", "Quatre", "Pair"])
+        self.assertEqual(journal[-1]["status"], "observed")
+
+    async def test_uncertain_batch_reviewed_before_first_input(self):
+        self.server.correct_on_review = True
+        job = config.Mission("Review", self.address + "/batch", mode="goal")
+        states = []
+        session = Session(job, lambda _, kind, value: states.append(value) if kind == "state" else None)
+        await asyncio.wait_for(session.run(self.settings, False), 45)
+        self.assertEqual(states[-1], "done")
+        first, second = self.server.batch_requests
+        self.assertEqual(second["areas"], first["areas"])
+        self.assertEqual(len(second["answerReview"]["proposal"]["actions"]), 4)
+
+    async def test_batch_preflight_and_changed_question(self):
+        mission = config.Mission("Dynamic batch", self.address + "/batch?change")
+        pointers = []
+        session = Session(mission, lambda _, kind, value: pointers.append(value) if kind == "pointer" else None)
+        context = await session.open_browser()
+        try:
+            page = await context.initial_tab()
+            await page.goto(mission.url)
+            page, _ = await session.active_page(context)
+            obs = Observation(page, mission)
+            try:
+                areas = await obs.read()
+                actions = {c["label"]: {"action": "click", "target": c["id"]} for c in areas[0]["controls"]}
+                first, second, submit = (actions[key] for key in ("Deux", "Quatre", "Envoyer"))
+                for items in ([submit, first], [first, {"action": "click", "target": 200}],
+                              [first, dict(actions["Parité"], action="choose", option=99)]):
+                    with self.assertRaises(InvalidAction):
+                        AnswerBatch(obs, items)
+                self.assertEqual(pointers, [])
+                batch = AnswerBatch(obs, [first, second, submit])
+                with self.assertRaises(PageChanged):
+                    await session.apply_choices(context, page, batch, session.revision)
+                self.assertEqual(len(pointers), 1)
+            finally:
+                await obs.close()
+        finally:
+            await context.close()
+
+    async def test_batch_manual_control_during_delay_cancels_submission(self):
+        job = config.Mission("Delay", self.address + "/batch", mode="auto", answer_delay=1)
+        countdown = asyncio.Event()
+        session = Session(job, lambda _, kind, value: countdown.set() if kind == "countdown" and value else None)
+        task = asyncio.create_task(session.run(self.settings, False))
+        try:
+            await asyncio.wait_for(countdown.wait(), 35)
+            session.set_manual("paused")
+            await asyncio.sleep(1.2)
+            page = (await session.active_page(session.context))[0]
+            obs = Observation(page, job)
+            try:
+                await obs.read()
+                self.assertEqual(obs.selected_choices(), ["Deux", "Quatre", "Pair"])
+                self.assertFalse(QuestionMemory(job).records)
+            finally:
+                await obs.close()
+        finally:
+            task.cancel()
+            await task
 
     async def test_parallel_profiles_modes_and_evidence(self):
         self.server.barrier = threading.Barrier(2)

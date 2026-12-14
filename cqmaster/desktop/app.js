@@ -456,9 +456,10 @@ function renderTurns(mission, turns) {
     const mode = {none: "Fast", low: "Reasoning (low)", xhigh: "Reasoning (xhigh)"}[turn.effort];
     entry.append(node("h3", `Step ${turn.step} · ${mode} · ${turn.status}`));
     if (turn.reasoning) entry.append(node("h4", "Reasoning"), node("div", turn.reasoning, "turn-text"));
-    if (turn.answer || turn.response) {
+    if (turn.answer || (turn.response && !turn.plan)) {
       entry.append(node("h4", "Response"), node("div", turn.answer || turn.response, "turn-text"));
     }
+    if (turn.plan) entry.append(node("h4", "Proposed actions"), node("div", turn.plan, "turn-text"));
     if (turn.summary) entry.append(node("h4", "Explanation"), node("div", turn.summary, "turn-summary"));
     return entry;
   });
