@@ -7,6 +7,7 @@ from tempfile import TemporaryDirectory
 import threading
 import time
 import unittest
+import httpx
 from unittest.mock import AsyncMock, Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
@@ -646,6 +647,64 @@ class Fixture(BaseHTTPRequestHandler):
                        kind="application/json")
 
 
+class UsageTests(unittest.IsolatedAsyncioTestCase):
+    def test_usage_recovers_after_storage_failure(self):
+        tmp = self.enterContext(TemporaryDirectory())
+        self.enterContext(patch.object(config, "DATA_DIR", Path(tmp)))
+        snapshots = []
+        queue = AIQueue(1, snapshots.append)
+        other = AIQueue(1, snapshots.append)
+        payload = {"usage": {"prompt_tokens": 10, "completion_tokens": 2}}
+        with patch("cqmaster.usage.sqlite3.connect", side_effect=OSError):
+            queue.record_usage(payload)
+        self.assertFalse(snapshots[-1]["usage"]["saved"])
+        other.record_usage(payload)
+        queue.record_usage(payload)
+        usage = snapshots[-1]["usage"]
+        self.assertTrue(usage["saved"])
+        self.assertEqual(usage["total"]["input"], 30)
+        self.assertEqual(usage["current"]["input"], 20)
+
+    async def test_usage_across_restarts(self):
+        tmp = self.enterContext(TemporaryDirectory())
+        self.enterContext(patch.object(config, "DATA_DIR", Path(tmp)))
+        snapshots = []
+        queue = AIQueue(1, snapshots.append)
+        action = json.dumps({"action": "wait", "seconds": 5})
+        chunk = {"choices": [{"delta": {"content": action}, "finish_reason": "stop"}]}
+        final = {"choices": [], "usage": {"prompt_tokens": 120, "completion_tokens": 15}}
+        stream = "".join(f"data: {json.dumps(item)}\n\n" for item in (chunk, final, final)) + "data: [DONE]\n"
+        responses = [
+            httpx.Response(200, text=stream, headers={"content-type": "text/event-stream"}),
+            httpx.Response(400, text="Unknown stream_options"),
+            httpx.Response(200, json={"choices": [{"message": {"content": action}}],
+                                      "usage": {"total_tokens": 35, "completion_tokens": 5}}),
+        ]
+        requests = []
+
+        def send(request):
+            requests.append(json.loads(request.content))
+            return responses.pop(0)
+
+        async with LocalModel(config.Settings(), queue=queue) as model:
+            await model.client.aclose()
+            model.client = httpx.AsyncClient(base_url="https://test.invalid/", transport=httpx.MockTransport(send))
+            for step in (1, 2):
+                await model.decide({"areas": []}, b"", step=step)
+        self.assertTrue(requests[0]["stream_options"]["include_usage"])
+        self.assertNotIn("stream_options", requests[2])
+        self.assertTrue(requests[2]["stream"])
+        totals = snapshots[-1]["usage"]["total"]
+        self.assertEqual(totals, dict(input=150, output=20, requests=2, missing=0, unsplit=0))
+        restarted = AIQueue(1, snapshots.append)
+        self.assertEqual(snapshots[-1]["usage"]["total"], totals)
+        restarted.record_usage({"timings": {"prompt_n": 12, "predicted_n": 4}})
+        restarted.record_usage({"usage": {"total_tokens": 30}})
+        restarted.record_usage({"usage": {"prompt_tokens": -2}})
+        self.assertEqual(snapshots[-1]["usage"]["current"],
+                         dict(input=12, output=4, requests=3, missing=1, unsplit=30))
+
+
 class DecisionTests(unittest.IsolatedAsyncioTestCase):
     def test_chrome_close_waits_for_exiting_process(self):
         for exited in (True, False):
@@ -1098,6 +1157,14 @@ class DesktopFlow(unittest.IsolatedAsyncioTestCase):
                     toolbar.scrollWidth <= toolbar.clientWidth];
             })()""")
             self.assertEqual(manual, [False, True, "none", True, True])
+            self.assertEqual(await evaluate("""(() => {
+                renderUsage({total:{input:1000000,output:500000,requests:20},
+                             current:{input:0,output:0,requests:1,missing:1}});
+                const values = [$('usage-total').textContent, $('usage-cost').textContent];
+                $('usage-period').value = 'current';
+                $('usage-period').dispatchEvent(new Event('change'));
+                return [...values, $('usage-total').textContent, $('usage-warning').hidden];
+            })()"""), ["1,500,000", "$0.096", "0", False])
         finally:
             await context.close()
 

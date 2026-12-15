@@ -185,8 +185,27 @@
 
         <section class="activity-view" id="activity-view" hidden>
           <header class="page-head">
-            <div class="page-title"><h1>AI activity</h1><p>Track requests from your sessions and model discovery.</p></div>
+            <div class="page-title"><h1>AI activity</h1><p>Token usage and live requests across all sessions.</p></div>
           </header>
+          <section class="card usage-card" aria-labelledby="usage-title">
+            <header class="card-head">
+              <h2 id="usage-title">Token usage</h2>
+              <select id="usage-period" aria-label="Usage period">
+                <option value="total">All time</option>
+                <option value="current">This launch</option>
+              </select>
+            </header>
+            <dl class="usage-stats">
+              <div><dt>Total tokens</dt><dd id="usage-total">0</dd></div>
+              <div><dt>Input</dt><dd id="usage-input">0</dd></div>
+              <div><dt>Output</dt><dd id="usage-output">0</dd></div>
+              <div><dt>Est. API cost (USD)</dt><dd id="usage-cost">—</dd></div>
+            </dl>
+            <div class="usage-bar" aria-hidden="true"><i id="input-share"></i><i id="output-share"></i></div>
+            <p id="usage-summary"></p>
+            <p id="usage-warning" hidden></p>
+            <p id="usage-pricing"></p>
+          </section>
           <div class="activity-grid">
             <section class="card queue-card" aria-labelledby="queue-title">
               <header class="card-head"><h2 id="queue-title"><span class="glyph" aria-hidden="true">&#xE8FD;</span>Request queue</h2><span id="queue-limit" class="read-only"></span></header>

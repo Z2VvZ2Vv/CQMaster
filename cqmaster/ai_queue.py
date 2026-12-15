@@ -3,6 +3,8 @@ from collections import deque
 from dataclasses import dataclass
 from time import monotonic
 
+from .usage import Usage
+
 
 @dataclass(eq=False)
 class Request:
@@ -27,7 +29,13 @@ class AIQueue:
         self.publish = publish
         self.waiting = deque()
         self.active = {}
+        self.usage = Usage()
         self._publish()
+
+    def record_usage(self, payload):
+        counts = self.usage.record(payload)
+        self._publish()
+        return counts
 
     def set_limit(self, limit):
         self.limit = limit
@@ -35,7 +43,7 @@ class AIQueue:
 
     def _publish(self):
         self.publish({"limit": self.limit, "waiting": [item.snapshot() for item in self.waiting],
-                      "active": [item.snapshot() for item in self.active]})
+                      "active": [item.snapshot() for item in self.active], "usage": self.usage.snapshot()})
 
     def _advance(self):
         while self.waiting and len(self.active) < self.limit:

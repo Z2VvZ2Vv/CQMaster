@@ -487,7 +487,41 @@ function renderQueue(id, requests, now, waiting) {
   ]));
 }
 
+// OpenRouter Qwen4 35B A3B reference rates, USD per million tokens, Dec 2026.
+const referenceRates = {input: 0.024, output: 0.144};
+let latestUsage;
+$("usage-period").addEventListener("change", () => renderUsage(latestUsage));
+
+function renderUsage(usage) {
+  latestUsage = usage;
+  const period = $("usage-period").value;
+  const {input = 0, output = 0, missing = 0, unsplit = 0, requests = 0} = usage?.[period] || {};
+  const total = input + output + unsplit;
+  const count = n => n.toLocaleString("en-US");
+  const {input: inRate, output: outRate} = referenceRates;
+  const cost = (input * inRate + output * outRate) / 1e6;
+  const usd = n => n > 0 && n < 0.00001 ? "<$0.00001" :
+    n.toLocaleString("en-US", {style: "currency", currency: "USD", maximumFractionDigits: 5});
+  text("usage-total", count(total));
+  text("usage-input", count(input));
+  text("usage-output", count(output));
+  text("usage-cost", input + output ? usd(cost) : "—");
+  $("input-share").style.width = `${100 * input / (total || 1)}%`;
+  $("output-share").style.width = `${100 * output / (total || 1)}%`;
+  const since = period === "total" && usage?.since ? ` · Since ${usage.since}` : "";
+  text("usage-summary", requests ? `${count(requests - missing)} of ${count(requests)} responses reported tokens${since}` :
+    "Waiting for the first model response.");
+  const warnings = [];
+  if (missing) warnings.push("Totals exclude responses without usage data.");
+  if (unsplit) warnings.push(`${count(unsplit)} tokens have no input/output breakdown and are excluded from cost.`);
+  if (usage?.saved === false) warnings.push("Could not save or load usage history.");
+  $("usage-warning").hidden = !warnings.length;
+  text("usage-warning", warnings.join(" "));
+  text("usage-pricing", `Qwen4 35B A3B · OpenRouter equivalent for all models at $${inRate} input / $${outRate} output per million tokens. Local Q8 running costs vary.`);
+}
+
 function renderActivity(ai) {
+  renderUsage(ai.usage);
   text("queue-limit", `${ai.limit} concurrent slot${ai.limit > 1 ? "s" : ""}`);
   text("inflight-count", String(ai.active.length));
   text("waiting-count", String(ai.waiting.length));

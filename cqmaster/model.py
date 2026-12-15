@@ -279,6 +279,7 @@ class LocalModel:
         self.reasoning_parameters = dict.fromkeys(REASONING_TOKENS, parameter)
         self.tokens_parameter = "max_tokens"
         self.streaming = True
+        self.include_usage = True
 
     async def __aenter__(self):
         return self
@@ -332,6 +333,7 @@ class LocalModel:
         message = {"content": "", "reasoning_content": ""}
         finish = None
         last_update = 0
+        metadata = {}
         async for line in response.aiter_lines():
             if line.startswith("event:") and line[6:].strip() == "error":
                 raise ModelError("The AI server reported an error during streaming.")
@@ -344,6 +346,10 @@ class LocalModel:
                 payload = json.loads(data)
                 if payload.get("error") is not None:
                     raise ModelError("The AI server reported an error during streaming.")
+                # The last SSE event often carries usage with an empty choices array.
+                for key in ("usage", "timings"):
+                    if isinstance(payload.get(key), dict) and payload[key]:
+                        metadata[key] = payload[key]
                 choice = payload["choices"][0]
                 delta = choice.get("delta") or choice.get("message") or {}
                 if not isinstance(delta, dict) or choice.get("finish_reason") == "error":
@@ -365,7 +371,8 @@ class LocalModel:
         else:
             if not finish:
                 raise ModelError("The AI stream ended before the response was complete.")
-        return httpx.Response(response.status_code, json={"choices": [{"message": message, "finish_reason": finish}]})
+        return httpx.Response(response.status_code, json={**metadata, "choices": [
+            {"message": message, "finish_reason": finish}]})
 
     @staticmethod
     def read_response(response):
@@ -426,6 +433,11 @@ class LocalModel:
             response = await self.complete(messages, label, schema=schema,
                                            effort=effort, on_update=publish)
             payload = self.read_response(response)
+            if self.queue and isinstance(payload, dict):
+                prompt, output, unsplit, missing = self.queue.record_usage(payload)
+                detail = ("Usage unavailable" if missing else f"{unsplit:,} tokens" if unsplit
+                          else f"{prompt + output:,} tokens · {prompt:,} in / {output:,} out")
+                self.log("info", f"{label} · {detail}")
             try:
                 choice = payload["choices"][0]
                 message = choice["message"]
@@ -460,6 +472,8 @@ class LocalModel:
             parameter = self.reasoning_parameters[effort]
             if self.streaming:
                 body["stream"] = True
+                if self.include_usage:
+                    body["stream_options"] = {"include_usage": True}
             if self.json_mode:
                 body["response_format"] = schema if self.action_schema else {"type": "json_object"}
             if parameter == "chat_template_kwargs":
@@ -475,6 +489,9 @@ class LocalModel:
             if response.status_code not in {400, 422, 500}:
                 return response
             error = response.text.lower()
+            if self.streaming and self.include_usage and ("stream_options" in error or "include_usage" in error):
+                self.include_usage = False
+                continue
             schema_error = any(field in error for field in ("response_format", "json_schema", "anyof", "grammar"))
             if response.status_code == 500 and "conflicting thinking settings" not in error and not schema_error:
                 return response

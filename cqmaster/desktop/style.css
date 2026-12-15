@@ -450,6 +450,22 @@ dialog::backdrop { background: #1b14285c; backdrop-filter: blur(2px); }
 .narrow #state-filter { font-size: 12px; padding-inline: 8px; }
 .settings-view, .activity-view { width: 100%; margin-inline: auto; }
 .activity-view { max-width: 1150px; }
+.usage-card { margin-bottom: 16px; padding-bottom: 14px; }
+#usage-period { font: inherit; font-size: 13px; color: var(--text); background: var(--soft);
+  border: 1px solid var(--line); padding: 5px 9px; border-radius: 8px; }
+.usage-stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; margin: 16px; }
+.usage-stats dt, .usage-card p { color: var(--muted); font-size: 12px; }
+.usage-stats dd { margin: 4px 0 0; font-size: clamp(18px, 2vw, 26px); font-weight: 600;
+  font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+#usage-cost { color: var(--green); }
+.usage-bar { display: flex; margin: 0 16px 12px; height: 6px; background: var(--line); border-radius: 6px; overflow: hidden; }
+.usage-stats div:nth-child(2) dt::before, .usage-stats div:nth-child(3) dt::before {
+  content: ""; display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; }
+#input-share, .usage-stats div:nth-child(2) dt::before { background: #4783d4; }
+#output-share, .usage-stats div:nth-child(3) dt::before { background: #26aa98; }
+.usage-card p { margin: 4px 16px 0; }
+#usage-warning { color: var(--amber); }
+.narrow .usage-stats, .compact .usage-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .empty { background: radial-gradient(ellipse 52% 38% at 50% 50%, #69bfff22, transparent); }
 .empty .button { min-height: 44px; padding-inline: 24px; }
 .assistant-card { background: linear-gradient(115deg, #6ea2ff0f, transparent 80%), var(--card); }

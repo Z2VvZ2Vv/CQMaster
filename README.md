@@ -68,6 +68,12 @@ Set the default in **Settings → Default reasoning**. In **New session** or **E
 
 Configuration, browser profiles, question history and the rotating `CQMaster.log` file are stored in `%LOCALAPPDATA%\CQMaster`. Screenshots and raw AI conversations are kept in memory. Server and model settings apply to new sessions, and changes to the queue limit apply to the current queue.
 
+## Token usage and estimated cost
+
+**AI activity** tracks completed chat responses across sessions. Choose **This launch** or **All time**. Only aggregate counters and a start date are saved in `usage.sqlite3` in the app data folder. Older logs lack token counts. The app uses server usage or falls back to llama.cpp timings, which can omit cached input. Responses without counts are flagged. Tokens without an input/output split contribute only to the total.
+
+The USD estimate applies [OpenRouter Qwen4 35B A3B reference rates](https://openrouter.ai/qwen/qwen4-35b-a3b?view=api) from December 2026 to all models ($0.024 input and $0.144 output per million tokens). It excludes cache discounts and does not measure local Q8 electricity or hardware costs.
+
 ## Browser diagnostics
 
 Open **Advanced Logs → Open diagnostic logs**. Each application launch writes a dated file to `%TEMP%\CQMaster`. It includes the executable fingerprint, browser version, mission ID, quiz actions, selected labels, submission outcomes, recovery attempts and timings. It may contain course text and server names. The activity log excludes screenshots, credentials and raw AI conversations.
