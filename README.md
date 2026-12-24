@@ -1,14 +1,24 @@
-# CQMaster
+<p align="center">
+  <img src="docs/images/cqmaster-logo.png" alt="CQMaster logo" width="80" height="80">
+</p>
+<h1 align="center">CQMaster</h1>
+<p align="center">
+  A Windows app for running quizzes with an OpenAI-compatible model.<br>
+  Monitor multiple sessions in one workspace, each with its own Chrome profile.
+</p>
+<p align="center">
+  <a href="https://github.com/Z2VvZ2Vv/CQMaster/releases/latest">Download for Windows</a>
+</p>
 
-CQMaster is a Windows app that runs quizzes using an OpenAI-compatible API. Each session has its own browser profile, and multiple sessions can run at once.
+![CQMaster's All sessions view with two sample quizzes and their browser previews](docs/images/session-overview.png)
+
+*The All sessions view with two demonstration courses.*
 
 ## Launch
 
-Double-click `dist\CQMaster.exe`. CQMaster uses Google Chrome with Browser Use 1.0.12 and Microsoft Edge WebView2 for the desktop interface.
+Download `CQMaster.exe` from the latest GitHub release and double-click it. The portable Windows x64 executable bundles Python and Python.NET. Install Google Chrome and the Microsoft Edge WebView2 Runtime before launching. CQMaster uses Browser Use 1.0.12 for browser control.
 
 The launcher `CQMaster.cmd` uses the executable in `dist` first. Run `.venv\Scripts\python.exe main.py` directly to test source changes. If the executable is missing, the launcher uses Python 3.11 or later and installs dependencies in `.venv` on first launch.
-
-To share CQMaster with another Windows x64 PC, copy `dist\CQMaster.exe`. The executable bundles Python and Python.NET. Install Google Chrome and WebView2 Runtime on the destination PC.
 
 Chrome loads uBlock Origin Lite.
 
@@ -16,13 +26,17 @@ Chrome loads uBlock Origin Lite.
 
 Open **Settings**, enter the local API address, and select **Discover models**. Choose the exact model ID returned by the server. CQMaster adds `/v1` to an address supplied without a path. It uses `GET /models` and `POST /chat/completions`. The optional API key is kept in memory until you close the app.
 
-The default address is `http://pop-os-comfyui.tail917fd3.ts.net:8080`. Windows must be able to reach it over your Tailscale network. CQMaster sends a browser screenshot with each decision, so the selected model must accept images.
+If the API runs on the same PC, use its local address, for example `http://localhost:8080`. For a remote API, use an address reachable from the Windows PC. CQMaster sends a browser screenshot with each decision, so the selected model must accept images.
 
 With automatic reasoning, CQMaster uses fast navigation and light reasoning for quiz answers. Both modes can select and submit an answer in a single AI response. Uncertain or rejected answers trigger a deeper review. Auto mode also reviews separate submission decisions when needed. For repeated failures or an unconfirmed submission the app requests xhigh reasoning even if the session normally uses Low. Advanced Logs show API fallbacks.
 
 ## Workspace
 
 The title bar identifies the version and the first eight characters of the executable fingerprint. **All sessions** opens at startup. Visible tiles show live snapshots of active Chrome sessions, including manual control and sign-in screens. The overview stops requesting frames for hidden tiles. Closed browsers show a placeholder. Search by name or site, filter by status and select a tile to open it. Viewing another session leaves running sessions active. Progress and step counters reflect the current app run.
+
+![An open CQMaster session with a sample networking quiz, the Assistant panel and goal progress](docs/images/quiz-session.png)
+
+*A sample quiz alongside the Assistant panel, goal progress, and lesson notes.*
 
 The zoom selector adjusts the interface independently of the course page. **Auto** uses 67% at Windows scaling of 300%. The sidebar button makes room for Chrome. During manual control, use the arrows and tab selector in the browser toolbar. **Shift+Esc** moves keyboard focus to the tab selector.
 
