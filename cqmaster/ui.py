@@ -21,7 +21,7 @@ import webview
 from pywintypes import error as WindowsError
 
 from .config import (
-    DATA_DIR, GOALS, MAX_ANSWER_DELAY, REASONING_MODES, SESSION_REASONING_MODES,
+    DATA_DIR, GOALS, HOSTED_PROVIDERS, LOCAL_PROVIDERS, MAX_ANSWER_DELAY, REASONING_MODES, SESSION_REASONING_MODES,
     Mission, Settings, load_config, origin, save_config, web_url,
 )
 from .login import default_sign_in, protect
@@ -31,7 +31,7 @@ from .runtime import Runtime
 
 
 BUSY = {"opening", "login", "running", "paused", "stopping"}
-VERSION = "2.3.0"
+VERSION = "2.4.0"
 ASSETS = Path(__file__).with_name("desktop")
 ACTIVITY = logging.getLogger("cqmaster.activity")
 ACTIVITY.setLevel(logging.INFO)
@@ -168,6 +168,8 @@ class Desktop:
                       "pointerTrail": list(self._pointers.get(selected, ())),
                       "submitIn": self._countdown.get(selected), "intervention": self._intervention.get(selected)}
             values = {"api": self._settings.api, "model": self._settings.model, "reasoning": self._settings.reasoning,
+                      "provider": self._settings.provider,
+                      "providers": {"Local": LOCAL_PROVIDERS, "Cloud": HOSTED_PROVIDERS},
                       "hasKey": bool(self._settings.api_key), "parallelRequests": self._settings.parallel_requests}
             queue = {**self._queue, "now": monotonic()}
             if activity:
@@ -336,6 +338,8 @@ class Desktop:
     def detect_models(self, data):
         try:
             settings = self._settings_for(data)
+            if settings.provider in HOSTED_PROVIDERS and not settings.api_key and settings.provider != "OpenRouter":
+                return {"error": f"Enter your {settings.provider} API key to discover models."}
             call = asyncio.run_coroutine_threadsafe(self._runtime.discover(settings), self._runtime.loop)
             return {"models": call.result()}
         except CancelledError:
@@ -352,6 +356,8 @@ class Desktop:
             if command in {"start", "login"}:
                 if state in BUSY:
                     return {}
+                if command == "start" and self._settings.setup_error:
+                    return {"error": self._settings.setup_error}
                 self._states[selected] = "opening"
                 self._steps.pop(selected, None)
                 self._turns.pop(selected, None)

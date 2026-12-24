@@ -343,14 +343,13 @@ progress::-webkit-progress-value { background: var(--accent); border-radius: 10p
 .parallel-field input { width: 92px; }
 .parallel-field small { margin-left: 0; }
 .model-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 8px; }
+.provider-row { display: grid; grid-template-columns: minmax(155px, 1fr) minmax(0, 2fr); gap: 12px; }
+.field input:read-only { color: var(--muted); background: var(--soft); }
 .card-footer { padding: 12px 18px; background: var(--soft); border-top: 1px solid var(--line); display: flex; justify-content: flex-end; gap: 8px; border-radius: 0 0 12px 12px; }
 .button.danger { color: var(--danger); background: var(--card); }
 .button.danger:hover { background: var(--warning); border-color: var(--danger); }
 #delete-mission { margin-inline-end: auto; }
 #delete-name { overflow-wrap: anywhere; }
-.vision-card { display: flex; align-items: flex-start; gap: 13px; padding: 15px 18px; margin-top: 15px; }
-.vision-icon { width: 35px; height: 35px; display: grid; place-items: center; flex: none; border-radius: 9px; color: var(--tint-ink); background: var(--tint); }
-.vision-card p { color: var(--muted); font-size: 13px; line-height: 1.5; margin-top: 4px; }
 .form-status { font-size: 12.5px; color: var(--muted); min-height: 16px; }
 .form-status.error { color: var(--danger); }
 .form-status.success { color: var(--green); }
@@ -403,7 +402,7 @@ dialog::backdrop { background: #1b14285c; backdrop-filter: blur(2px); }
 .narrow .actions .button { padding: 0 8px; font-size: 12px; }
 .narrow .browser-toolbar { flex-wrap: wrap; }
 .narrow .commandbar { gap: 6px; }
-.narrow .model-row { grid-template-columns: minmax(0, 1fr); }
+.narrow .model-row, .narrow .provider-row { grid-template-columns: minmax(0, 1fr); }
 #toggle-sidebar { display: grid; place-items: center; width: 30px; height: 30px; border-radius: 8px; color: var(--muted); flex: none; }
 #toggle-sidebar:hover, .browser-toolbar .icon-button:hover { background: var(--hover); }
 .commandbar { border-bottom: none; }

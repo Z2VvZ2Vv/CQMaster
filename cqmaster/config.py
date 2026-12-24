@@ -6,8 +6,21 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 
-DEFAULT_API = "http://pop-os-comfyui.tail917fd3.ts.net:8080"
-DEFAULT_MODEL = "/etc/ajean/models/Swift-1.5-Qwen3.8-27B-Q8_0.gguf"
+LOCAL_PROVIDERS = {
+    "llama.cpp": "http://localhost:8080/v1",
+    "LM Studio": "http://localhost:1234/v1",
+    "Ollama": "http://localhost:11434/v1",
+}
+HOSTED_PROVIDERS = {
+    "OpenAI": "https://api.openai.com/v1",
+    "Google Gemini": "https://generativelanguage.googleapis.com/v1beta/openai",
+    "OpenRouter": "https://openrouter.ai/api/v1",
+    "Mistral AI": "https://api.mistral.ai/v1",
+    "Groq": "https://api.groq.com/openai/v1",
+}
+PROVIDERS = {**LOCAL_PROVIDERS, **HOSTED_PROVIDERS}
+DEFAULT_API = LOCAL_PROVIDERS["llama.cpp"]
+DEFAULT_MODEL = ""
 MAX_ANSWER_DELAY = 300
 REASONING_MODES = ("auto", "low", "xhigh")
 SESSION_REASONING_MODES = ("", *REASONING_MODES)
@@ -60,6 +73,23 @@ class Settings:
         if parts.query or parts.fragment:
             raise ValueError("Enter the API address without query parameters or a fragment.")
         return address.rstrip("/") + ("/v1" if parts.path in {"", "/"} else "")
+
+    @property
+    def provider(self):
+        try:
+            base = self.base
+        except ValueError:
+            # Keep the settings editor accessible for malformed saved URLs.
+            return "Custom"
+        return next((name for name, url in PROVIDERS.items() if url == base), "Custom")
+
+    @property
+    def setup_error(self):
+        if not self.model:
+            return "Choose a vision model in AI settings before starting automation."
+        if self.provider in HOSTED_PROVIDERS and not self.api_key:
+            return f"Enter your {self.provider} API key in AI settings before starting automation."
+        return ""
 
 
 @dataclass

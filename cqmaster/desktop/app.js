@@ -23,6 +23,7 @@ let settings = {};
 let goals = {};
 let settingsDraft = false;
 let settingsRevision = 0;
+let customAddress = "";
 let lastSidebar, lastActions;
 let requestId = 0;
 let api;
@@ -314,19 +315,60 @@ $("reset-search").addEventListener("click", () => {
   $("session-search").focus();
 });
 
+function setKeyState(saved) {
+  hadKey = saved;
+  $("api-key").value = "";
+  $("api-key").placeholder = saved ? "Key already set" : "";
+  $("clear-key").hidden = !saved;
+}
+
+function resetDiscovery() {
+  settingsRevision += 1;
+  $("detect").disabled = false;
+  $("models").replaceChildren();
+  status("settings-status", "");
+}
+
+function selectProvider() {
+  resetDiscovery();
+  const provider = $("provider").value;
+  const {Local, Cloud} = settings.providers;
+  const address = Local[provider] || Cloud[provider];
+  const saved = provider === settings.provider;
+  $("api").readOnly = Boolean(address);
+  $("api").value = address && saved ? settings.api : address || customAddress;
+  const sameServer = saved && $("api").value === settings.api;
+  $("model").value = sameServer ? settings.model : "";
+  text("key-hint", (Cloud[provider] ? "Required for quizzes" : "Optional") + " · Kept in memory only");
+  setKeyState(sameServer && settings.hasKey);
+}
+
+$("provider").addEventListener("change", selectProvider);
+$("api").addEventListener("input", () => {
+  customAddress = $("api").value;
+  resetDiscovery();
+  setKeyState(false);
+  $("model").value = "";
+});
+$("api-key").addEventListener("input", resetDiscovery);
+
 function showSettings() {
   view = "settings";
   if (!settingsDraft) {
     settingsDraft = true;
-    $("api").value = settings.api || "";
-    $("model").value = settings.model || "";
+    $("provider").replaceChildren();
+    for (const [label, providers] of Object.entries(settings.providers)) {
+      const group = node("optgroup");
+      group.label = label;
+      for (const name of Object.keys(providers)) group.append(new Option(name, name));
+      $("provider").append(group);
+    }
+    $("provider").append(new Option("Custom API", "Custom"));
+    $("provider").value = settings.provider;
+    customAddress = settings.provider === "Custom" ? settings.api : "";
+    selectProvider();
     $("reasoning").value = settings.reasoning || "auto";
     $("parallel-requests").value = settings.parallelRequests || 1;
-    $("api-key").value = "";
-    hadKey = Boolean(settings.hasKey);
-    $("api-key").placeholder = hadKey ? "Key already set" : "";
-    $("clear-key").hidden = !hadKey;
-    status("settings-status", "");
   }
   status("notice", "");
   renderViews(session());
@@ -389,6 +431,7 @@ function renderSidebar(data) {
   $("queue-shortcut").hidden = !(inFlight || waiting);
   text("queue-shortcut-text", `AI · ${inFlight} in flight · ${waiting} waiting`);
   const model = data.settings.model;
+  text("sidebar-provider", data.settings.provider === "Custom" ? "Custom API" : data.settings.provider || "AI model");
   text("sidebar-model", model.split(/[\\/]/).at(-1) || "Set up a model");
   $("sidebar-model").title = model;
 }
@@ -655,6 +698,7 @@ async function refresh() {
 
 function updateStepSetting(mode) {
   const goalMode = mode === "goal";
+  $("goal-help").hidden = !goalMode;
   $("step-setting").hidden = goalMode;
   $("step-setting-help").hidden = goalMode;
   missionForm.elements.namedItem("max_steps").disabled = goalMode;
@@ -707,7 +751,8 @@ document.addEventListener("click", (event) => {
     case "activity": showActivity(); break;
     case "cancel-settings":
       settingsDraft = false;
-      settingsRevision += 1;
+      setKeyState(false);
+      resetDiscovery();
       showSessions();
       break;
     case "new": showMission(null); break;
@@ -880,10 +925,8 @@ function settingsValues() {
 }
 
 $("clear-key").addEventListener("click", () => {
-  hadKey = false;
-  $("api-key").value = "";
-  $("api-key").placeholder = "";
-  $("clear-key").hidden = true;
+  resetDiscovery();
+  setKeyState(false);
   $("api-key").focus();
 });
 
@@ -901,35 +944,34 @@ $("detect").addEventListener("click", async () => {
         option.value = name;
         return option;
       }));
-      if (!result.models.includes($("model").value))
-        $("model").value = result.models.find((name) => name.toLowerCase().includes("qwen")) || result.models[0];
+      if (!$("model").value && result.models.length === 1) $("model").value = result.models[0];
       status("settings-status", result.models.length === 1 ? "AI server reached. Found 1 model." :
-        `AI server reached. Found ${result.models.length} models.`, "success");
+        `Found ${result.models.length} models. Choose a model that supports images.`, "success");
     }
   } catch {
     if (revision === settingsRevision) status("settings-status", "Could not reach the CQMaster engine.", "error");
   } finally {
-    $("detect").disabled = false;
+    if (revision === settingsRevision) $("detect").disabled = false;
   }
 });
 
 settingsForm.addEventListener("submit", async (event) => {
   event.preventDefault();
   const button = settingsForm.querySelector("[type=submit]");
+  resetDiscovery();
+  const revision = settingsRevision;
   button.disabled = true;
   try {
     const result = await api.save_settings(settingsValues());
+    if (revision !== settingsRevision) return;
     if (result.error) status("settings-status", result.error, "error");
     else {
-      hadKey = result.hasKey;
-      $("api-key").value = "";
-      $("api-key").placeholder = hadKey ? "Key already set" : "";
-      $("clear-key").hidden = !hadKey;
+      setKeyState(result.hasKey);
       status("settings-status", "Settings saved.", "success");
       await refresh();
     }
   } catch {
-    status("settings-status", "Could not save settings.", "error");
+    if (revision === settingsRevision) status("settings-status", "Could not save settings.", "error");
   } finally {
     button.disabled = false;
   }

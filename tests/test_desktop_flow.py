@@ -706,6 +706,31 @@ class UsageTests(unittest.IsolatedAsyncioTestCase):
 
 
 class DecisionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_provider_discovery_and_vision_request(self):
+        for name, address in config.PROVIDERS.items():
+            settings = config.Settings(api=address, model="demo-vision", api_key="test-key")
+            with self.subTest(provider=name):
+                requests = []
+
+                def send(request):
+                    requests.append(request)
+                    if request.method == "GET":
+                        return httpx.Response(200, json={"data": [{"id": settings.model}]})
+                    message = {"content": '{"action":"wait","seconds":1}'}
+                    return httpx.Response(200, json={"choices": [{"message": message}]})
+
+                with patch.object(httpx.AsyncHTTPTransport, "handle_async_request", side_effect=send):
+                    async with LocalModel(settings) as model:
+                        self.assertEqual(await model.list_models(), [settings.model])
+                        action = await model.decide({"areas": [], "mode": "goal"}, b"image", step=1)
+                self.assertEqual(action["action"], "wait")
+                self.assertEqual([str(r.url) for r in requests], [address + "/models", address + "/chat/completions"])
+                self.assertEqual(requests[1].headers["Authorization"], "Bearer test-key")
+                body = json.loads(requests[1].content)
+                self.assertEqual(body["messages"][1]["content"][1]["type"], "image_url")
+                if name in config.HOSTED_PROVIDERS:
+                    self.assertEqual(body["response_format"]["type"], "json_object")
+
     def test_chrome_close_waits_for_exiting_process(self):
         for exited in (True, False):
             with self.subTest(exited=exited), patch("cqmaster.chrome_pipe._winapi") as windows:
@@ -850,6 +875,27 @@ class DecisionTests(unittest.IsolatedAsyncioTestCase):
 
 
 class SessionSettings(unittest.TestCase):
+    def test_provider_defaults_and_key_isolation(self):
+        with TemporaryDirectory() as folder, patch.object(config, "DATA_DIR", Path(folder)), patch("cqmaster.ui.Runtime"):
+            desktop = Desktop()
+            self.assertEqual(desktop._settings.base, "http://localhost:8080/v1")
+            self.assertEqual(desktop._settings.model, "")
+            data = {"api": config.PROVIDERS["OpenAI"], "model": "vision", "key": "test-key"}
+            self.assertEqual(desktop.save_settings(data), {"hasKey": True})
+            saved, _ = config.load_config()
+            self.assertEqual(saved.provider, "OpenAI")
+            self.assertFalse(saved.api_key)
+            self.assertNotIn("test-key", (Path(folder) / "config.json").read_text(encoding="utf-8"))
+            self.assertTrue(saved.setup_error)
+            data.update(key="", keepKey=True)
+            self.assertEqual(desktop._settings_for(data).api_key, "test-key")
+            data["api"] = config.PROVIDERS["Google Gemini"]
+            self.assertFalse(desktop._settings_for(data).api_key)
+            data["api"] = "https://example.test/gateway/v1"
+            self.assertEqual(desktop.save_settings(data), {"hasKey": False})
+            saved, _ = config.load_config()
+            self.assertEqual((saved.provider, saved.base), ("Custom", data["api"]))
+
     def test_reasoning_setting_round_trips_and_defaults_for_existing_config(self):
         with TemporaryDirectory() as folder, patch.object(config, "DATA_DIR", Path(folder)):
             (Path(folder) / "config.json").write_text('{"settings":{},"missions":[]}', encoding="utf-8")
@@ -1165,6 +1211,40 @@ class DesktopFlow(unittest.IsolatedAsyncioTestCase):
                 $('usage-period').dispatchEvent(new Event('change'));
                 return [...values, $('usage-total').textContent, $('usage-warning').hidden];
             })()"""), ["1,500,000", "$0.096", "0", False])
+        finally:
+            await context.close()
+
+    async def test_provider_switch_during_model_discovery(self):
+        job = config.Mission("Demo", self.address + "/index.html")
+        context = await Session(job, lambda *_: None).open_browser()
+        try:
+            tab = await context.initial_tab()
+            await tab.goto(job.url)
+            presets = json.dumps({"Local": config.LOCAL_PROVIDERS, "Cloud": config.HOSTED_PROVIDERS})
+            reply = await tab.command("Runtime.evaluate", {
+                "expression": """(async (providers) => {
+                    if (document.readyState !== 'complete') await new Promise(resolve => addEventListener('load', resolve));
+                    settings = {provider: 'OpenAI', api: providers.Cloud.OpenAI, model: 'vision', hasKey: true, providers};
+                    let finish;
+                    api = {detect_models: () => new Promise(resolve => finish = resolve)};
+                    showSettings();
+                    const saved = settingsValues().keepKey;
+                    $('api-key').value = 'demo';
+                    $('detect').click();
+                    $('provider').value = 'Ollama';
+                    $('provider').dispatchEvent(new Event('change'));
+                    finish({models: ['stale-model']});
+                    await Promise.resolve();
+                    const values = settingsValues();
+                    $('provider').value = 'Custom';
+                    $('provider').dispatchEvent(new Event('change'));
+                    return [saved, values.api, values.key, values.keepKey, values.model,
+                            $('models').children.length, $('api').readOnly, $('detect').disabled];
+                })(""" + presets + ")",
+                "returnByValue": True, "awaitPromise": True,
+            })
+            self.assertNotIn("exceptionDetails", reply)
+            self.assertEqual(reply["result"]["value"], [True, config.PROVIDERS["Ollama"], "", False, "", 0, False, False])
         finally:
             await context.close()
 

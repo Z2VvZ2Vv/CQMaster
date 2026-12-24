@@ -6,6 +6,8 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from .config import HOSTED_PROVIDERS
+
 
 INSTRUCTIONS = """You operate a quiz session selected by the user in their browser.
 questionMemory contains earlier actions on this question in this mission. Check the
@@ -274,10 +276,17 @@ class LocalModel:
         self.client = httpx.AsyncClient(base_url=base + "/", headers=headers, trust_env=False,
                                         timeout=httpx.Timeout(75, connect=8))
         self.json_mode = True
-        self.action_schema = True
-        parameter = "chat_template_kwargs" if QWEN.search(settings.model) else "reasoning_effort"
+        # The local action grammar uses a top-level anyOf and optional fields.
+        # Hosted APIs can reject that schema even when they accept JSON mode.
+        provider = settings.provider
+        self.action_schema = provider not in HOSTED_PROVIDERS
+        parameter = "reasoning_effort"
+        if provider in {"Groq", "Mistral AI"}:
+            parameter = None
+        elif provider not in HOSTED_PROVIDERS and QWEN.search(settings.model):
+            parameter = "chat_template_kwargs"
         self.reasoning_parameters = dict.fromkeys(REASONING_TOKENS, parameter)
-        self.tokens_parameter = "max_tokens"
+        self.tokens_parameter = "max_completion_tokens" if provider == "OpenAI" else "max_tokens"
         self.streaming = True
         self.include_usage = True
 
@@ -482,7 +491,10 @@ class LocalModel:
                     "reasoning_effort": "off" if effort == "none" else effort,
                 }
             elif parameter == "reasoning_effort":
-                body["reasoning_effort"] = effort
+                if self.settings.provider == "Google Gemini" and effort == "xhigh":
+                    body["reasoning_effort"] = "high"
+                else:
+                    body["reasoning_effort"] = effort
             timeout = httpx.Timeout(REASONING_TIMEOUT[effort], connect=8)
             response = await self.request("POST", "chat/completions", label, json=body, timeout=timeout,
                                           on_update=on_update)

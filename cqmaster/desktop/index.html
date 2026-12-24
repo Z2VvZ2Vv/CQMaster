@@ -37,7 +37,7 @@
         </button>
         <div class="model-strip">
           <span class="model-symbol glyph" aria-hidden="true">&#xE950;</span>
-          <div><span class="model-caption">Local model</span><strong id="sidebar-model">—</strong></div>
+          <div><span class="model-caption" id="sidebar-provider">AI model</span><strong id="sidebar-model">—</strong></div>
         </div>
       </div>
     </aside>
@@ -101,7 +101,7 @@
             <span class="empty-spark glyph">&#xE73E;</span>
           </div>
           <h1>What are you learning today?</h1>
-          <p>Open a course, set a goal and follow along in Chrome.</p>
+          <p>Use Goal mode to work through course modules, or Auto for a single quiz.</p>
           <button class="button primary" type="button" data-do="new"><span class="glyph" aria-hidden="true">&#xE710;</span>New session</button>
         </section>
 
@@ -221,14 +221,17 @@
 
         <section class="settings-view" id="settings-view" hidden>
           <header class="page-head">
-            <div class="page-title"><h1>AI settings</h1><p>Connect CQMaster to the server hosting your model.</p></div>
+            <div class="page-title"><h1>AI settings</h1><p>Choose a vision model. Each decision sends page text and a screenshot to your provider.</p></div>
           </header>
           <form id="settings-form" class="card settings-card">
             <header class="card-head"><h2><span class="glyph" aria-hidden="true">&#xE950;</span>Model server</h2></header>
             <div class="settings-fields">
-              <label class="field"><span>Local API address</span><input id="api" name="api" required spellcheck="false" autocomplete="off"></label>
+              <div class="provider-row">
+                <label class="field"><span>Provider</span><select id="provider"></select></label>
+                <label class="field"><span>API address</span><input id="api" name="api" required spellcheck="false" autocomplete="off" placeholder="https://example.com/v1"></label>
+              </div>
               <div class="model-row">
-                <label class="field"><span>API key <small>Optional, kept until the app closes</small></span><input id="api-key" name="key" type="password" autocomplete="off"></label>
+                <label class="field"><span>API key <small id="key-hint"></small></span><input id="api-key" name="key" type="password" autocomplete="off"></label>
                 <button class="button secondary" type="button" id="clear-key" hidden>Clear key</button>
               </div>
               <div class="model-row">
@@ -251,10 +254,6 @@
               <button class="button primary" type="submit">Save settings</button>
             </footer>
           </form>
-          <section class="card vision-card">
-            <span class="vision-icon glyph" aria-hidden="true">&#xEB9F;</span>
-            <div><h2>Question analysis</h2><p>Each decision includes the page text and a screenshot. Choose a model that supports images to read quiz photos and diagrams.</p></div>
-          </section>
         </section>
       </main>
     </div>
@@ -270,10 +269,12 @@
         <label class="field"><span>Session or account name</span><input name="name" maxlength="80" placeholder="For example, Networking course" required autofocus></label>
         <label class="field"><span>Course or quiz address</span><input name="url" required spellcheck="false" autocomplete="off" placeholder="https://"></label>
         <fieldset class="mode"><legend>Mode</legend>
-          <label><input name="mode" type="radio" value="goal"><span><strong>Goal</strong><small>Keep going toward a goal</small></span></label>
+          <label><input name="mode" type="radio" value="goal"><span><strong>Goal</strong><small>Follow an objective across course modules</small></span></label>
           <label><input name="mode" type="radio" value="auto"><span><strong>Auto</strong><small>Complete one quiz</small></span></label>
         </fieldset>
-        <label class="field"><span>Goal to achieve</span><textarea name="goal" rows="2" maxlength="2500"></textarea></label>
+        <label class="field"><span>Goal to achieve</span><textarea name="goal" rows="2" maxlength="2500" aria-describedby="goal-help"></textarea>
+          <small id="goal-help">Goal mode keeps lesson notes and tracks progress until the course confirms your objective.</small>
+        </label>
         <label class="field"><span>Reasoning for this session</span>
           <select name="reasoning" aria-describedby="session-reasoning-help">
             <option value="">Use global setting</option>

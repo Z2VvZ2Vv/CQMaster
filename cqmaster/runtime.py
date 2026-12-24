@@ -361,6 +361,8 @@ class Session:
                 visual = asyncio.create_task(self.preview(context))
                 if manual:
                     await self.login(context, "Open the quiz in the Chrome panel and sign in if prompted.")
+                    if settings.setup_error:
+                        raise NeedUser(settings.setup_error)
                 elif status in {401, 403}:
                     await self.login(context, f"The site returned HTTP {status}. Check access in the Chrome panel.",
                                      automatic=True)

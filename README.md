@@ -3,8 +3,8 @@
 </p>
 <h1 align="center">CQMaster</h1>
 <p align="center">
-  A Windows app for running quizzes with an OpenAI-compatible model.<br>
-  Monitor multiple sessions in one workspace, each with its own Chrome profile.
+  Work through a course in <strong>Goal mode</strong> or run a single quiz in <strong>Auto mode</strong>.<br>
+  CQMaster uses a vision model to read the page and control Chrome on Windows.
 </p>
 <p align="center">
   <a href="https://github.com/Z2VvZ2Vv/CQMaster/releases/latest">Download for Windows</a>
@@ -12,7 +12,19 @@
 
 ![CQMaster's All sessions view with two sample quizzes and their browser previews](docs/images/session-overview.png)
 
-*The All sessions view with two demonstration courses.*
+*Two sample sessions running side by side, each with its own Chrome profile.*
+
+## Goal mode
+
+**Goal is the default for new sessions.** Open **New session**, enter the course address, and describe what you want to finish. Include a clear stopping point.
+
+> Complete modules 1 through 3, including their practice quizzes. Stop when the course shows all three as complete.
+
+CQMaster follows the course navigation, keeps lesson excerpts for later questions, and updates the progress estimate when the course shows evidence of progress. It displays 100% once it verifies the objective. Open **Lesson notes** to review the saved excerpts or **Control Chrome** to take over.
+
+![Goal mode with a sample networking quiz, the Assistant panel and estimated course progress](docs/images/quiz-session.png)
+
+For a single quiz, choose **Auto**. It stops at the result or the step limit.
 
 ## Launch
 
@@ -24,25 +36,29 @@ Chrome loads uBlock Origin Lite.
 
 ## Connect your model
 
-Open **Settings**, enter the local API address, and select **Discover models**. Choose the exact model ID returned by the server. CQMaster adds `/v1` to an address supplied without a path. It uses `GET /models` and `POST /chat/completions`. The optional API key is kept in memory until you close the app.
+Open **Settings** and choose a **Provider**. Each decision sends page text and a browser screenshot to the selected API.
 
-If the API runs on the same PC, use its local address, for example `http://localhost:8080`. For a remote API, use an address reachable from the Windows PC. CQMaster sends a browser screenshot with each decision, so the selected model must accept images.
+| Provider | Setup |
+| --- | --- |
+| Local | Start llama.cpp, LM Studio, or Ollama and choose the matching preset. |
+| Cloud | Choose OpenAI, Google Gemini, OpenRouter, Mistral AI, or Groq and enter your API key. |
+| Custom API | Enter the base URL of another OpenAI-compatible server, including any required path. CQMaster adds `/v1` to addresses with no path. |
 
-With automatic reasoning, CQMaster uses fast navigation and light reasoning for quiz answers. Both modes can select and submit an answer in a single AI response. Uncertain or rejected answers trigger a deeper review. Auto mode also reviews separate submission decisions when needed. For repeated failures or an unconfirmed submission the app requests xhigh reasoning even if the session normally uses Low. Advanced Logs show API fallbacks.
+Select **Discover models** and choose a model that supports images and chat, or enter its exact ID. Model lists can also include text-only models. Select **Save settings** to use the provider for new sessions. API keys stay in memory and must be entered again after restarting CQMaster.
+
+Fresh installations point to `http://localhost:8080/v1` with no model selected. The API client uses `GET /models` for discovery and `POST /chat/completions` for decisions.
+
+With automatic reasoning, CQMaster uses fast navigation and light reasoning for quiz answers. Both modes can select and submit an answer in a single AI response. Uncertain or rejected answers trigger a deeper review. Auto mode also reviews separate submission decisions when needed. For repeated failures or an unconfirmed submission, the app requests deeper reasoning where supported, even if the session normally uses Low. Available reasoning levels depend on the provider and model. **Advanced Logs** shows API fallbacks.
 
 ## Workspace
 
 The title bar identifies the version and the first eight characters of the executable fingerprint. **All sessions** opens at startup. Visible tiles show live snapshots of active Chrome sessions, including manual control and sign-in screens. The overview stops requesting frames for hidden tiles. Closed browsers show a placeholder. Search by name or site, filter by status and select a tile to open it. Viewing another session leaves running sessions active. Progress and step counters reflect the current app run.
 
-![An open CQMaster session with a sample networking quiz, the Assistant panel and goal progress](docs/images/quiz-session.png)
-
-*A sample quiz alongside the Assistant panel, goal progress, and lesson notes.*
-
 The zoom selector adjusts the interface independently of the course page. **Auto** uses 67% at Windows scaling of 300%. The sidebar button makes room for Chrome. During manual control, use the arrows and tab selector in the browser toolbar. **Shift+Esc** moves keyboard focus to the tab selector.
 
-## Run a quiz
+## Run a session
 
-1. Select **New session** and enter a name, starting address, and goal. **Auto** stops at the result of one quiz or at its step limit. **Goal** follows the requested objective and shows an estimate of overall progress when the course provides enough evidence. CQMaster shows 100% once it verifies the result.
+1. Select **New session**, enter a name and starting address, then choose **Goal** or **Auto**.
 2. Select **Start** to begin automation or **Open Chrome** to use the page manually first. When a sign-in or verification interrupts automation, finish it in the browser panel and select **Continue** once the quiz is visible.
 3. Use a separate session for each account. **Control Chrome** pauses automation so you can click, scroll, drag, type, or switch tabs in the panel. **Resume AI** rereads the current page. **Stop** closes that session’s browser process.
 
